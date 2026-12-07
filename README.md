@@ -19,7 +19,7 @@
 
 ## 🌟 核心特性
 
-- **🪶 极简零侵入接入**：纯 Python 标准 AstrBot 插件，不修改 AstrBot Core / Desktop 源码；注册为自定义 `Provider`（`antigravity_acp`）并保持 `runner_type = "local"`，完整保留 AstrBot 原生 Persona 人格、会话持久化与插件钩子。
+- **🪶 极简零侵入接入**：纯 Python 标准 AstrBot 插件，不修改 AstrBot Core / Desktop 源码；注册为自定义 `Provider`（`Antigravity ACP` / `Google Antigravity (ACP)`）并保持 `runner_type = "local"`，完整保留 AstrBot 原生 Persona 人格、会话持久化与插件钩子。
 - **🔌 直连官方 `agy acp` 协议**：直接复用本机已安装的 Google Antigravity CLI，通过标准 ACP（JSON-RPC 2.0 over stdio）接入个人订阅模型，无需外部中转服务、不托管或复制登录凭据。
 - **🔗 轻量进程内 HTTP MCP 桥**：在插件同进程启动仅监听 `127.0.0.1` 的微型 HTTP MCP 端点，无缝把 AstrBot `@llm_tool` 生态工具暴露给 Antigravity 内循环调用，同时自动过滤重复的内置搜索/计算机工具。
 - **🎭 动静分离人设同步**：静态 Persona 与可选 `<identity_override>` 仅在建会话时注入一次，每轮动态上下文（时间、RAG、记忆）增量传入，连续多轮复用同一 ACP Session，兼顾低延迟与缓存命中。
@@ -59,11 +59,13 @@ AstrBot (外层)                          Antigravity ACP (内层)
    ```
    （或直接克隆至 `data/plugins/astrbot_plugin_antigravity_acp` 后重载插件）
 2. 若本机尚未完成授权，在聊天中发送 `/agy login` 按提示完成官方 OAuth 登录。
-3. 在 AstrBot「服务提供商」中选择 `antigravity_acp` 与目标模型，即可开箱使用。
+3. 在 AstrBot「服务提供商」中选择 `Google Antigravity (ACP)`（类型 `Antigravity ACP`）与目标模型，即可开箱使用。
 
 ---
 
 ## 🛠️ 管理指令
+
+> 以下管理指令均仅限 AstrBot 管理员执行。
 
 | 指令 | 说明 |
 | :--- | :--- |
@@ -71,7 +73,6 @@ AstrBot (外层)                          Antigravity ACP (内层)
 | `/agy models` | 拉取并列出当前账号可用模型与配置选项 |
 | `/agy auth` | 检查当前 ACP 登录与订阅状态 |
 | `/agy login [--abort]` | 发起当前插件 profile 的官方 OAuth 登录（`--abort` 取消等待） |
-| `/agy reload` | 平滑重启 ACP 守护进程并重载配置 |
 
 ---
 
@@ -82,9 +83,9 @@ AstrBot (外层)                          Antigravity ACP (内层)
 | 配置分组 | 关键项 | 默认值 / 说明 |
 | :--- | :--- | :--- |
 | **模型与推理**<br/>`model_settings` | `default_thinking_effort`<br/>`stream_thoughts` | 默认思考深度 `high`（`low`/`medium`/`high`/`max`）<br/>是否流式转发思考过程（默认 `false`） |
-| **工具与沙箱**<br/>`harness_permissions` | `enable_agy_web_search`<br/>`enable_astrbot_mcp_bridge`<br/>`file_access_policy`<br/>`shell_execution_policy` | 开启 AGY 原生搜索（默认 `true`）<br/>开启本地 MCP 桥（默认 `true`）<br/>默认 `readonly_workspace`<br/>默认 `disabled`（支持 `allowlist_only` 白名单） |
+| **工具与沙箱**<br/>`harness_permissions` | `enable_agy_web_search`<br/>`enable_astrbot_mcp_bridge`<br/>`workspace_root`<br/>`file_access_policy`<br/>`shell_execution_policy` | 开启 AGY 原生搜索（默认 `true`）<br/>开启本地 MCP 桥（默认 `true`）<br/>沙箱工作区根目录（留空默认使用插件数据目录下的 `workspace`）<br/>默认 `readonly_workspace`<br/>默认 `disabled`（支持 `allowlist_only` 白名单） |
 | **人格与会话**<br/>`persona_and_session` | `suppress_coding_persona`<br/>`max_session_turns_before_compact` | 注入 `<identity_override>` 优先遵循 AstrBot 人格（默认 `true`）<br/>单 Session 最大连续轮数（默认 `50`） |
-| **进程与网络**<br/>`runtime_and_proxy` | `command` / `args`<br/>`proxy_url` | 默认 `agy` + `["acp"]`（自动附加独立 profile）<br/>可选 HTTP 代理（默认 `http://127.0.0.1:7890`，留空禁用） |
+| **进程与网络**<br/>`runtime_and_proxy` | `command` / `args`<br/>`proxy_url` | 默认 `agy` + `["acp"]`（自动附加独立 profile）<br/>可选 HTTP 代理（默认留空禁用，可按需填写如 `http://127.0.0.1:7890`） |
 
 ---
 

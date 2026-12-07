@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import logging
 import os
 import secrets
 import sys
@@ -31,7 +30,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agy_acp import installer  # noqa: E402
 from agy_acp.acp_client import AcpClient  # noqa: E402
 
-log = logging.getLogger("smoke")
+
+def _log(fmt: str, *args: Any) -> None:
+    print(fmt % args if args else fmt, file=sys.stderr, flush=True)
 
 
 def dump(title: str, data: Any) -> None:
@@ -59,7 +60,7 @@ async def mcp_handler(request: web.Request) -> web.StreamResponse:
     if request.method != "POST":
         return web.Response(status=405)
     msg = await request.json()
-    log.info("[mcp] <- %s", json.dumps(msg, ensure_ascii=False))
+    _log("[mcp] <- %s", json.dumps(msg, ensure_ascii=False))
     method = msg.get("method")
     if "id" not in msg:  # notification
         return web.Response(status=202)
@@ -111,7 +112,7 @@ current_turn = Turn()
 
 def on_notification(method: str, params: dict[str, Any]) -> None:
     if method != "session/update":
-        log.info("[notify] %s %s", method, params)
+        _log("[notify] %s %s", method, params)
         return
     update = params["update"]
     kind = update.get("sessionUpdate")
@@ -123,7 +124,7 @@ def on_notification(method: str, params: dict[str, Any]) -> None:
         print(text, end="", flush=True)
     else:
         current_turn.other.append(update)
-        log.info("[update] %s", json.dumps(update, ensure_ascii=False)[:800])
+        _log("[update] %s", json.dumps(update, ensure_ascii=False)[:800])
 
 
 async def on_request(method: str, params: dict[str, Any]) -> Any:
@@ -265,8 +266,4 @@ if __name__ == "__main__":
     )
     parser.add_argument("-v", "--verbose", action="store_true")
     ns = parser.parse_args()
-    logging.basicConfig(
-        level=logging.DEBUG if ns.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
     sys.exit(asyncio.run(main(ns)))

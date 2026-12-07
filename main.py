@@ -4,10 +4,10 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import suppress
 
-from astrbot.api import AstrBotConfig, logger, star
+from astrbot.api import AstrBotConfig, FunctionTool, logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.api.provider import ProviderRequest
-from astrbot.core.agent.tool import FunctionTool
+from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.provider.register import (
     provider_cls_map,
     provider_registry,
@@ -22,30 +22,28 @@ from .provider import (
 )
 
 
-@star.register(
-    "astrbot_plugin_antigravity_acp",
-    "median-dxz",
-    "通过官方 ACP 协议接入 Google Antigravity 个人订阅模型",
-    "0.1.0",
-)
-class AntigravityACPPlugin(star.Star):
+class AntigravityACPPlugin(Star):
     """Lifecycle and command manager for the Google Antigravity ACP Provider."""
 
     def __init__(
         self,
-        context: star.Context,
+        context: Context,
         config: AstrBotConfig | None = None,
     ) -> None:
         super().__init__(context)
         self.config = config
         self.runtime = get_runtime_manager()
-        self.runtime.configure(config, star_context=context)
+        self.runtime.configure(
+            config,
+            star_context=context,
+            data_root=StarTools.get_data_dir("astrbot_plugin_antigravity_acp"),
+        )
         logger.info("Plugin loaded. Warming up ACP daemon and session pool asynchronously...")
         self.runtime.start_warmup()
 
     def _is_using_antigravity_provider(self, event: AstrMessageEvent) -> bool:
         prov = self.context.get_using_provider(event.unified_msg_origin)
-        return prov is not None and prov.provider_config["type"] == PROVIDER_TYPE_NAME
+        return prov is not None and prov.provider_config.get("type") == PROVIDER_TYPE_NAME
 
     @filter.on_llm_request()
     async def on_llm_request(
@@ -76,6 +74,7 @@ class AntigravityACPPlugin(star.Star):
     def agy_group(self) -> None:
         """Antigravity ACP 管理指令组"""
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @agy_group.command("status")
     async def agy_status(self, event: AstrMessageEvent) -> AsyncGenerator[MessageEventResult, None]:
         """查看 Antigravity ACP 守护进程与沙盒状态"""
@@ -97,6 +96,7 @@ class AntigravityACPPlugin(star.Star):
             lines.append(f"- 最近授权链接: {self.runtime.last_auth_url}")
         yield event.plain_result("\n".join(lines))
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @agy_group.command("models")
     async def agy_models(self, event: AstrMessageEvent) -> AsyncGenerator[MessageEventResult, None]:
         """连接 ACP 并列出当前账号可用模型"""
@@ -119,6 +119,7 @@ class AntigravityACPPlugin(star.Star):
 
         yield event.plain_result("\n".join(lines))
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @agy_group.command("auth")
     async def agy_auth(self, event: AstrMessageEvent) -> AsyncGenerator[MessageEventResult, None]:
         """通过 ACP 协议检查当前登录与订阅状态"""
@@ -145,6 +146,7 @@ class AntigravityACPPlugin(star.Star):
             display = f"- 登录状态: 检查失败\n- 错误信息: {prefix}{result.error_message}"
         yield event.plain_result(display)
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @agy_group.command("login")
     async def agy_login(
         self, event: AstrMessageEvent, action: str = ""

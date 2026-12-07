@@ -27,7 +27,16 @@ from .prompt_builder import (
 )
 from .session_pool import SessionEntry, SessionPool
 
-DEFAULT_DATA_ROOT = Path("D:/AstrBot/data/plugin_data/astrbot_plugin_antigravity_acp")
+PLUGIN_DATA_DIR_NAME = "astrbot_plugin_antigravity_acp"
+
+
+def _resolve_default_data_root() -> Path:
+    try:
+        from astrbot.api.star import StarTools
+
+        return StarTools.get_data_dir(PLUGIN_DATA_DIR_NAME)
+    except Exception:
+        return (Path.cwd() / "data" / "plugin_data" / PLUGIN_DATA_DIR_NAME).resolve(strict=False)
 
 
 class AcpAuthenticationRequiredError(AcpError):
@@ -59,16 +68,11 @@ class AntigravitySessionManager:
     """Manages the installed agy acp process, MCP bridge, and session pool."""
 
     def __init__(self, data_root: Path | None = None) -> None:
-        if data_root is None:
-            try:
-                from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
-
-                data_root = Path(get_astrbot_plugin_data_path()) / "astrbot_plugin_antigravity_acp"
-            except Exception:
-                data_root = DEFAULT_DATA_ROOT
-        self.data_root = data_root
+        self.data_root: Path = (
+            data_root if data_root is not None else _resolve_default_data_root()
+        )
         self.mcp_bridge = LocalHttpMcpBridge()
-        self.guard = PermissionGuard()
+        self.guard = PermissionGuard(default_workspace_root=self.data_root / "workspace")
         self.star_context: Any = None
         self.pool = SessionPool(max_turns=50, warm_target_size=2)
 
@@ -78,7 +82,7 @@ class AntigravitySessionManager:
         self.suppress_coding_persona: bool = True
         self.command: str = "agy"
         self.args: list[str] = ["acp"]
-        self.proxy_url: str = "http://127.0.0.1:1081"
+        self.proxy_url: str = ""
 
         self._client: AcpClient | None = None
         self._closed = False
@@ -101,9 +105,16 @@ class AntigravitySessionManager:
         """Backward-compatibility alias for self.pool._sessions."""
         return self.pool._sessions
 
-    def configure(self, plugin_cfg: dict[str, Any] | None, star_context: Any = None) -> None:
+    def configure(
+        self,
+        plugin_cfg: dict[str, Any] | None,
+        star_context: Any = None,
+        data_root: Path | None = None,
+    ) -> None:
         self._closed = False
         self.tier_info = {}
+        if data_root is not None:
+            self.data_root = data_root
         if star_context is not None:
             self.star_context = star_context
         cfg = plugin_cfg or {}
@@ -117,7 +128,7 @@ class AntigravitySessionManager:
             if isinstance(cfg.get("harness_permissions"), dict)
             else {}
         )
-        self.guard = PermissionGuard(perm_cfg)
+        self.guard = PermissionGuard(perm_cfg, default_workspace_root=self.data_root / "workspace")
 
         persona_cfg = (
             cfg.get("persona_and_session")
@@ -133,10 +144,7 @@ class AntigravitySessionManager:
         )
         self.command = str(rt_cfg.get("command") or "agy").strip()
         self.args = list(rt_cfg.get("args", ["acp"]))
-        raw_proxy = str(rt_cfg.get("proxy_url") or "http://127.0.0.1:1081").strip()
-        if raw_proxy.startswith("socks5://127.0.0.1:1081"):
-            raw_proxy = "http://127.0.0.1:1081"
-        self.proxy_url = raw_proxy
+        self.proxy_url = str(rt_cfg.get("proxy_url") or "").strip()
 
     def _on_notification(self, method: str, params: dict[str, Any]) -> None:
         if method != "session/update":

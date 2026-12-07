@@ -8,17 +8,14 @@ import uuid
 from collections.abc import AsyncGenerator
 from typing import Any, Literal
 
-from astrbot.core import logger
+from astrbot.api import ToolSet, logger
+from astrbot.api.provider import LLMResponse, Provider, ProviderType
 from astrbot.core.agent.message import ContentPart, Message
-from astrbot.core.agent.tool import ToolSet
 from astrbot.core.platform.astr_message_event import current_message_event
 from astrbot.core.provider.entities import (
-    LLMResponse,
-    ProviderType,
     TokenUsage,
     ToolCallsResult,
 )
-from astrbot.core.provider.provider import Provider
 from astrbot.core.provider.register import (
     provider_cls_map,
     provider_registry,

@@ -21,7 +21,7 @@ for _path in ([_astrbot_root] if _astrbot_root else []) + [str(_project_parent)]
     if _path and _path not in sys.path:
         sys.path.insert(0, _path)
 
-from astrbot.core.agent.tool import FunctionTool, ToolSet  # noqa: E402
+from astrbot.api import FunctionTool, ToolSet  # noqa: E402
 from astrbot.core.provider.register import provider_cls_map  # noqa: E402
 
 from astrbot_plugin_antigravity_acp.agy_acp.mcp_tool_bridge import (  # noqa: E402

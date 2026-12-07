@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Any
 
-logger = logging.getLogger("astrbot_plugin_antigravity_acp")
+from astrbot.api import logger
 
 FILE_READ_TOOLS = (
     "view_file",
@@ -45,12 +44,20 @@ SUBAGENT_TOOLS = (
 
 
 class PermissionGuard:
-    def __init__(self, cfg: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        cfg: dict[str, Any] | None = None,
+        *,
+        default_workspace_root: Path | None = None,
+    ) -> None:
         cfg = cfg or {}
         self.enable_agy_web_search: bool = bool(cfg.get("enable_agy_web_search", True))
         self.enable_astrbot_mcp_bridge: bool = bool(cfg.get("enable_astrbot_mcp_bridge", True))
-        raw_root = str(cfg.get("workspace_root") or "D:/AstrBot/data/agy_workspace")
-        self.workspace_root: Path = Path(raw_root).resolve(strict=False)
+        raw_root = str(cfg.get("workspace_root") or "").strip()
+        fallback_root = default_workspace_root or (Path.cwd() / "agy_workspace")
+        self.workspace_root: Path = (
+            Path(raw_root) if raw_root else fallback_root
+        ).resolve(strict=False)
         self.file_access_policy: str = str(cfg.get("file_access_policy") or "readonly_workspace")
         self.shell_execution_policy: str = str(cfg.get("shell_execution_policy") or "disabled")
         self.shell_command_allowlist: list[str] = [

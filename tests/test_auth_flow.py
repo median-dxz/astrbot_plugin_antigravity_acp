@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import importlib
-import logging
 import sys
 import tempfile
 import types
@@ -17,8 +16,16 @@ _plugin_root = Path(__file__).resolve().parents[1]
 if str(_plugin_root) not in sys.path:
     sys.path.insert(0, str(_plugin_root))
 
+
+class _NoopLogger:
+    def _noop(self, *args: object, **kwargs: object) -> None:
+        pass
+
+    debug = info = warning = error = exception = _noop
+
+
 api = types.ModuleType("astrbot.api")
-api.logger = logging.getLogger("auth-flow-tests")
+api.logger = _NoopLogger()
 sys.modules["astrbot"] = types.ModuleType("astrbot")
 sys.modules["astrbot.api"] = api
 
@@ -69,31 +76,49 @@ def command_group(*args, **kwargs):
     return decorate
 
 
+_star_tools = types.SimpleNamespace(
+    get_data_dir=staticmethod(
+        lambda plugin_name="astrbot_plugin_antigravity_acp": Path(tempfile.gettempdir())
+        / plugin_name
+    )
+)
+
 for name, attrs in {
     "astrbot.api": {
         "logger": api.logger,
         "AstrBotConfig": dict,
-        "star": types.SimpleNamespace(Star=StarBase, Context=object, register=identity),
+        "FunctionTool": object,
+        "ToolSet": object,
+    },
+    "astrbot.api.star": {
+        "Star": StarBase,
+        "Context": object,
+        "StarTools": _star_tools,
     },
     "astrbot.api.event": {
         "AstrMessageEvent": object,
         "MessageEventResult": object,
-        "filter": types.SimpleNamespace(on_llm_request=identity, command_group=command_group),
+        "filter": types.SimpleNamespace(
+            on_llm_request=identity,
+            command_group=command_group,
+            permission_type=identity,
+            PermissionType=types.SimpleNamespace(ADMIN="admin"),
+        ),
     },
-    "astrbot.api.provider": {"ProviderRequest": object},
-    "astrbot.core": {"logger": api.logger},
+    "astrbot.api.provider": {
+        "ProviderRequest": object,
+        "LLMResponse": Response,
+        "Provider": ProviderBase,
+        "ProviderType": types.SimpleNamespace(CHAT_COMPLETION="chat_completion"),
+    },
     "astrbot.core.agent.message": {"ContentPart": object, "Message": object},
-    "astrbot.core.agent.tool": {"ToolSet": object, "FunctionTool": object},
     "astrbot.core.platform.astr_message_event": {
         "current_message_event": types.SimpleNamespace(get=lambda: None)
     },
     "astrbot.core.provider.entities": {
-        "LLMResponse": Response,
         "TokenUsage": object,
         "ToolCallsResult": object,
-        "ProviderType": types.SimpleNamespace(CHAT_COMPLETION="chat_completion"),
     },
-    "astrbot.core.provider.provider": {"Provider": ProviderBase},
     "astrbot.core.provider.register": {
         "provider_cls_map": {},
         "provider_registry": [],

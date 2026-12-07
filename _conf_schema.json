@@ -35,8 +35,8 @@
       "workspace_root": {
         "description": "AGY 专属工作区目录",
         "type": "string",
-        "default": "D:/AstrBot/data/agy_workspace",
-        "hint": "沙箱根目录。当开启文件或终端权限时，AGY 的操作将被限制在此目录内"
+        "default": "",
+        "hint": "沙箱根目录。留空时默认使用插件数据目录下的 workspace 子目录；开启文件或终端权限时，AGY 的操作将被限制在此目录内"
       },
       "file_access_policy": {
         "description": "本地文件访问权限 (view_file / create_file / edit_file)",
@@ -103,8 +103,9 @@
       },
       "proxy_url": {
         "description": "代理地址",
+        "hint": "可选 HTTP 代理地址（例如 http://127.0.0.1:7890），留空则不使用代理",
         "type": "string",
-        "default": "http://127.0.0.1:7890"
+        "default": ""
       }
     }
   }

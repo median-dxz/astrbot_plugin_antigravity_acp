@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import io
-import logging
 import sys
 import tempfile
 import types
@@ -14,8 +13,22 @@ from pathlib import Path
 from aiohttp import ClientSession
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+class _CaptureLogger:
+    def __init__(self) -> None:
+        self.buffer = io.StringIO()
+
+    def _write(self, msg: object, *args: object, **kwargs: object) -> None:
+        text = str(msg) % args if args else str(msg)
+        self.buffer.write(text + "\n")
+
+    debug = info = warning = error = exception = _write
+
+
+_capture_logger = _CaptureLogger()
 api = types.ModuleType("astrbot.api")
-api.logger = logging.getLogger("observability-tests")
+api.logger = _capture_logger
 sys.modules["astrbot"] = types.ModuleType("astrbot")
 sys.modules["astrbot.api"] = api
 
@@ -27,19 +40,7 @@ from agy_acp.session_manager import AcpExecutionError, AntigravitySessionManager
 class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.output = io.StringIO()
-        self.handler = logging.StreamHandler(self.output)
-        logging.getLogger().addHandler(self.handler)
-        logging.getLogger().setLevel(logging.DEBUG)
-        for lg in logging.root.manager.loggerDict.values():
-            if isinstance(lg, logging.Logger):
-                lg.setLevel(logging.DEBUG)
-                lg.addHandler(self.handler)
-
-    def tearDown(self) -> None:
-        logging.getLogger().removeHandler(self.handler)
-        for lg in logging.root.manager.loggerDict.values():
-            if isinstance(lg, logging.Logger):
-                lg.removeHandler(self.handler)
+        _capture_logger.buffer = self.output
 
     async def test_rpc_errors_propagate_and_clear_pending_state(self) -> None:
         client = AcpClient(lambda *_: None, lambda *_: None, lambda _: None)
