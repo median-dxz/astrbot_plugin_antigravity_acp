@@ -1,0 +1,111 @@
+{
+  "model_settings": {
+    "description": "模型与推理配置",
+    "type": "object",
+    "items": {
+      "default_thinking_effort": {
+        "description": "默认思考深度 (Thinking Effort / Level)",
+        "hint": "仅在请求未指定思考深度时使用；max 映射为模型支持的最高档",
+        "type": "string",
+        "default": "high",
+        "options": ["low", "medium", "high", "max"]
+      },
+      "stream_thoughts": {
+        "description": "在回复中流式展示思考过程 (Thought Chunks)",
+        "type": "bool",
+        "default": false
+      }
+    }
+  },
+  "harness_permissions": {
+    "description": "AGY 内置工具与安全权限",
+    "type": "object",
+    "items": {
+      "enable_agy_web_search": {
+        "description": "启用 AGY 原生 Google 联网搜索与网页读取 (search_web / read_url_content)",
+        "type": "bool",
+        "default": true
+      },
+      "enable_astrbot_mcp_bridge": {
+        "description": "启用本地 MCP 桥",
+        "hint": "允许 AGY 调用 AstrBot 的定时任务、知识库与第三方 @llm_tool 插件",
+        "type": "bool",
+        "default": true
+      },
+      "workspace_root": {
+        "description": "AGY 专属工作区目录",
+        "type": "string",
+        "default": "D:/AstrBot/data/agy_workspace",
+        "hint": "沙箱根目录。当开启文件或终端权限时，AGY 的操作将被限制在此目录内"
+      },
+      "file_access_policy": {
+        "description": "本地文件访问权限 (view_file / create_file / edit_file)",
+        "type": "string",
+        "default": "readonly_workspace",
+        "options": [
+          "disabled",
+          "readonly_workspace",
+          "readwrite_workspace",
+          "unrestricted"
+        ]
+      },
+      "shell_execution_policy": {
+        "description": "终端命令执行权限 (run_command)",
+        "type": "string",
+        "default": "disabled",
+        "options": ["disabled", "allowlist_only", "workspace_unrestricted"]
+      },
+      "shell_command_allowlist": {
+        "description": "终端命令白名单前缀",
+        "hint": "当 shell_execution_policy 为 allowlist_only 时生效",
+        "type": "list",
+        "default": ["git status", "git diff", "python --version", "dir", "ls"]
+      },
+      "enable_subagents": {
+        "description": "允许 AGY 派生子代理 (invoke_subagent / research / image-generator)",
+        "type": "bool",
+        "default": false
+      }
+    }
+  },
+  "persona_and_session": {
+    "description": "人格覆盖与会话同步策略",
+    "type": "object",
+    "items": {
+      "suppress_coding_persona": {
+        "description": "优先使用 AstrBot 人格",
+        "hint": "注入 <identity_override>，指示模型优先遵循 AstrBot 人格",
+        "type": "bool",
+        "default": true
+      },
+      "max_session_turns_before_compact": {
+        "description": "单个 Session 最大连续轮数",
+        "hint": "超过后将基于 AstrBot 压缩历史重建",
+        "type": "int",
+        "default": 50
+      }
+    }
+  },
+  "runtime_and_proxy": {
+    "description": "ACP 进程与代理网络环境配置",
+    "type": "object",
+    "items": {
+      "command": {
+        "description": "Antigravity CLI 命令或 agy.exe 完整路径",
+        "type": "string",
+        "default": "agy"
+      },
+      "args": {
+        "description": "CLI 启动参数",
+        "hint": "插件会自动追加专用 profile 目录参数",
+        "type": "list",
+        "default": ["acp"]
+      },
+      "proxy_url": {
+        "description": "代理地址",
+        "type": "string",
+        "default": "http://127.0.0.1:7890"
+      }
+    }
+  }
+}

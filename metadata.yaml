@@ -1,0 +1,15 @@
+name: astrbot_plugin_antigravity_acp
+display_name: Antigravity ACP Adapter
+desc: 通过 Google 官方 Antigravity CLI 的 ACP 协议接入个人 Google Antigravity 订阅模型，支持 AstrBot 与 Antigravity 双 Harness 协同、本地 HTTP MCP 工具桥接与可视化权限沙箱。
+short_desc: 通过官方 ACP 协议在 AstrBot 中接入 Antigravity 个人订阅模型与双 Harness 协同能力。
+version: 0.1.0
+author: median-dxz
+repo: https://github.com/median-dxz/astrbot_plugin_antigravity_acp
+social_link: https://github.com/median-dxz
+category: ai
+tags:
+  - antigravity
+  - acp
+  - gemini
+  - provider
+  - mcp

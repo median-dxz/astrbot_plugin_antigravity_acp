@@ -1,0 +1,23 @@
+[project]
+name = "astrbot-plugin-antigravity-acp"
+version = "0.1.0"
+description = "AstrBot custom Provider plugin integrating Google Antigravity ACP (personal subscription OAuth)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "aiohttp>=3.9",
+    "psutil>=5.9",
+]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+
+[tool.basedpyright]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
