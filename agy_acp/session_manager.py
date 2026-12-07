@@ -241,7 +241,7 @@ class AntigravitySessionManager:
                         "initialize",
                         {
                             "protocolVersion": 1,
-                            "clientInfo": {"name": "astrbot-antigravity-acp", "version": "0.1.1"},
+                            "clientInfo": {"name": "astrbot-antigravity-acp", "version": "0.1.2"},
                             "clientCapabilities": {
                                 "fs": {"readTextFile": False, "writeTextFile": False},
                                 "terminal": False,

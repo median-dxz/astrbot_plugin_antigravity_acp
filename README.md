@@ -1,17 +1,18 @@
 <div align="center">
-
 <img src="logo.png" alt="Antigravity ACP Adapter Logo" width="128" />
 
 # Antigravity ACP Adapter
 
-**轻量、无侵入的 AstrBot Provider 插件 —— 通过本机官方 `agy acp` 协议直连 Google Antigravity 个人订阅模型，简洁打通 AstrBot 与 Antigravity 双 Harness 协同。**
+**通过 Google 官方 Antigravity CLI 的 ACP 协议直连个人订阅模型 —— 极简轻量、无侵入的 AstrBot 与 Antigravity 双 Harness 协议桥接插件。**
+
+<p align="right"><em>—— 由最伟大最可爱的大模型 Gemini 编写！</em></p>
 
 [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.29.2%2C%3C5-7C3AED?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
 [![Python](https://img.shields.io/badge/Python-3.12+-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Protocol](https://img.shields.io/badge/Protocol-ACP%20%2B%20MCP-0EA5E9?style=flat-square)](docs/ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
 
-[核心特性](#-核心特性) · [架构一览](#-轻量架构一览) · [快速开始](#-快速开始) · [管理指令](#-管理指令) · [配置说明](#-配置说明) · [技术文档](#-技术文档) · [更新日志](CHANGELOG.md) · [合规声明](#-合规与免责声明)
+[核心特性](#-核心特性) · [能做什么](#-可以做什么与不会做什么) · [架构一览](#-轻量架构一览) · [快速开始](#-快速开始) · [管理指令](#-管理指令) · [配置说明](#-配置说明) · [技术文档](#-技术文档) · [更新日志](CHANGELOG.md) · [合规声明](#-合规与免责声明)
 
 </div>
 
@@ -22,10 +23,24 @@
 - **🪶 极简零侵入接入**：纯 Python 标准 AstrBot 插件，不修改 AstrBot Core / Desktop 源码；注册为自定义 `Provider`（`Antigravity ACP` / `Google Antigravity (ACP)`）并保持 `runner_type = "local"`，完整保留 AstrBot 原生 Persona 人格、会话持久化与插件钩子。
 - **🔌 直连官方 `agy acp` 协议**：直接复用本机已安装的 Google Antigravity CLI，通过标准 ACP（JSON-RPC 2.0 over stdio）接入个人订阅模型，无需外部中转服务、不托管或复制登录凭据。
 - **🔗 轻量进程内 HTTP MCP 桥**：在插件同进程启动仅监听 `127.0.0.1` 的微型 HTTP MCP 端点，无缝把 AstrBot `@llm_tool` 生态工具暴露给 Antigravity 内循环调用，同时自动过滤重复的内置搜索/计算机工具。
-- **🎭 动静分离人设同步**：静态 Persona 与可选 `<identity_override>` 仅在建会话时注入一次，每轮动态上下文（时间、RAG、记忆）增量传入，连续多轮复用同一 ACP Session，兼顾低延迟与缓存命中。
+- **⚡ 会话缓存复用与增量人设同步**：固定人设（Persona）与可选 `<identity_override>` 仅在新建会话时注入一次，每轮变化的时间/RAG/记忆增量补发；配合单进程预热会话池，连续多轮直接复用同一 ACP Session，兼顾低延迟与缓存命中。
 - **🔒 独立 Profile 与最小权限沙箱**：自动使用插件独立 `--gemini-dir` 目录，不干扰日常 CLI 配置；默认关闭命令执行、文件只读限定工作区，所有权限均可在 AstrBot WebUI 中直观开关。
 
----
+## 📌 可以做什么与不会做什么
+
+### ✅ 它可以做什么
+
+- **直接添加 ACP 模型提供商**：在 AstrBot「服务提供商」里开箱即用添加 `Google Antigravity (ACP)`，直接添加模型。
+- **单进程会话池复用，极速响应、低内存占用**：后台常驻单个 `agy acp` 进程并预热空闲会话，多轮对话直接复用，无需每轮冷启动。
+- **同时用上 AGY 原生能力 + AstrBot 工具生态**：一边享受 Antigravity 原生 Google 联网搜索与多步推理循环，一边通过极简本地 MCP 桥无缝调用 AstrBot 定时任务、知识库和第三方 `@llm_tool` 插件。
+- **把权限交回给你掌控**：文件读写、终端命令、联网搜索、子代理全部做成 WebUI 可视化开关，默认最小权限运行。
+
+### 🚫 它不会做什么
+
+- **不会保存、复制或上传你的账号凭据**：OAuth 登录与凭据全程由本机官方 `agy` CLI 独立保管，插件只走标准 ACP 协议通信。
+- **不会接管全套会话管理与人格系统**：聊天记录、会话切换、上下文压缩、人设与记忆依然完全由 AstrBot 原生接管，插件只做最薄的一层协议桥接。
+- **不会修改 AstrBot 源码，也不会内置或偷偷下载二进制文件**：纯标准插件运行，直接调用你本机已安装的官方 Antigravity CLI。
+- **不会默认开放本机写入或终端命令执行**：默认关闭 `run_command`、文件仅限工作区只读，绝不在未经授权的情况下触碰宿主环境。
 
 ## 🧩 轻量架构一览
 
@@ -40,8 +55,6 @@ AstrBot (外层)                          Antigravity ACP (内层)
 ```
 
 更详细的职责切分与交互时序见 [架构设计说明](docs/ARCHITECTURE.md)。
-
----
 
 ## 🚀 快速开始
 
@@ -61,8 +74,6 @@ AstrBot (外层)                          Antigravity ACP (内层)
 2. 若本机尚未完成授权，在聊天中发送 `/agy login` 按提示完成官方 OAuth 登录。
 3. 在 AstrBot「服务提供商」中选择 `Google Antigravity (ACP)`（类型 `Antigravity ACP`）与目标模型，即可开箱使用。
 
----
-
 ## 🛠️ 管理指令
 
 > 以下管理指令均仅限 AstrBot 管理员执行。
@@ -74,8 +85,6 @@ AstrBot (外层)                          Antigravity ACP (内层)
 | `/agy auth` | 检查当前 ACP 登录与订阅状态 |
 | `/agy login [--abort]` | 发起当前插件 profile 的官方 OAuth 登录（`--abort` 取消等待） |
 
----
-
 ## ⚙️ 配置说明
 
 在 AstrBot WebUI「插件配置」中可视化调整（完整字段见 [`_conf_schema.json`](_conf_schema.json)）：
@@ -86,8 +95,6 @@ AstrBot (外层)                          Antigravity ACP (内层)
 | **工具与沙箱**<br/>`harness_permissions` | `enable_agy_web_search`<br/>`enable_astrbot_mcp_bridge`<br/>`workspace_root`<br/>`file_access_policy`<br/>`shell_execution_policy` | 开启 AGY 原生搜索（默认 `true`）<br/>开启本地 MCP 桥（默认 `true`）<br/>沙箱工作区根目录（留空默认使用插件数据目录下的 `workspace`）<br/>默认 `readonly_workspace`<br/>默认 `disabled`（支持 `allowlist_only` 白名单） |
 | **人格与会话**<br/>`persona_and_session` | `suppress_coding_persona`<br/>`max_session_turns_before_compact` | 注入 `<identity_override>` 优先遵循 AstrBot 人格（默认 `true`）<br/>单 Session 最大连续轮数（默认 `50`） |
 | **进程与网络**<br/>`runtime_and_proxy` | `command` / `args`<br/>`proxy_url` | 默认 `agy` + `["acp"]`（自动附加独立 profile）<br/>可选 HTTP 代理（默认留空禁用，可按需填写如 `http://127.0.0.1:7890`） |
-
----
 
 ## 🧪 测试验证
 
@@ -102,15 +109,11 @@ python -u tests/smoke_test_acp.py
 ASTRBOT_APP_ROOT=/path/to/AstrBot/backend/app python -u tests/manual_plugin_integration.py
 ```
 
----
-
 ## 📖 技术文档
 
 - [架构设计说明](docs/ARCHITECTURE.md)：自定义 Provider 接入、双 Harness 职责边界与端到端交互时序。
 - [日志与可观测性说明](docs/OBSERVABILITY.md)：日志分级、脱敏边界、耗时指标与常见问题排查。
 - [更新日志](CHANGELOG.md)：各版本功能变更、规范适配与兼容性记录。
-
----
 
 ## 🛡️ 合规与免责声明
 

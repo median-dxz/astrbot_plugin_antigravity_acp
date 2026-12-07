@@ -198,7 +198,7 @@ class LocalHttpMcpBridge:
             result: dict[str, Any] = {
                 "protocolVersion": proto_ver,
                 "capabilities": {"tools": {"listChanged": True}},
-                "serverInfo": {"name": "astrbot_tools", "version": "0.1.1"},
+                "serverInfo": {"name": "astrbot_tools", "version": "0.1.2"},
             }
             return web.json_response({"jsonrpc": "2.0", "id": msg_id, "result": result})
 
