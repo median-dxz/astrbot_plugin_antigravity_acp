@@ -1,10 +1,23 @@
-# astrbot_plugin_antigravity_acp
+<div align="center">
 
-> 通过本机已安装的 **Google Antigravity CLI (`agy acp`)** 接入个人 Google Antigravity 订阅模型，并提供进程内轻量 HTTP MCP 工具桥接与安全沙箱治理的 AstrBot 插件。
+<img src="logo.png" alt="Antigravity ACP Adapter Logo" width="128" />
+
+# Antigravity ACP Adapter
+
+**通过本机官方 Google Antigravity CLI (`agy acp`) 接入个人订阅模型，提供 AstrBot + Antigravity 双 Harness 协同与本地 HTTP MCP 工具桥接。**
+
+[![AstrBot Plugin](https://img.shields.io/badge/AstrBot-Plugin-7C3AED?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
+[![Python](https://img.shields.io/badge/Python-3.12+-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![Protocol](https://img.shields.io/badge/Protocol-ACP%20%2B%20MCP-0EA5E9?style=flat-square)](docs/ARCHITECTURE.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
+
+[核心特性](#-核心特性) · [快速开始](#-前置条件与安装) · [管理指令](#-管理指令) · [配置说明](#-配置说明) · [测试验证](#-测试验证) · [技术文档](#-技术文档) · [合规声明](#-合规与免责声明)
+
+</div>
 
 ---
 
-## 核心特性
+## 🌟 核心特性
 
 - **官方 ACP 协议接入**：基于本机官方 Antigravity CLI（`agy acp`）以标准 ACP（JSON-RPC 2.0 over stdio）协议连接个人 Google Antigravity 订阅账号（`oauth-personal`），自动获取当前账号可用的模型列表。
 - **无侵入标准插件**：无需修改 AstrBot Core / Desktop 源码，注册为自定义 `Provider` 适配器（`antigravity_acp`），保持 AstrBot `runner_type = "local"`，完整保留 Persona 人格管理、会话历史持久化与事件钩子。
@@ -18,7 +31,7 @@
 
 ---
 
-## 前置条件与安装
+## 🚀 前置条件与安装
 
 ### 1. 前置条件
 
@@ -28,10 +41,10 @@
 
 ### 2. 安装插件
 
-- **方式一：通过 AstrBot 管理面板安装**
-  在 AstrBot WebUI 的「插件管理」中选择从仓库安装，填入本仓库地址：
+- **方式一：通过 AstrBot 管理面板安装**  
+  在 AstrBot WebUI 的「插件管理」中选择从仓库安装，填入本仓库地址：  
   `https://github.com/median-dxz/astrbot_plugin_antigravity_acp`
-- **方式二：手动安装**
+- **方式二：手动安装**  
   将本仓库克隆至 AstrBot 的 `data/plugins/astrbot_plugin_antigravity_acp` 目录后重载插件。
 
 ### 3. 首次使用
@@ -42,7 +55,7 @@
 
 ---
 
-## 管理指令
+## 🛠️ 管理指令
 
 在聊天中向机器人发送以下指令（按 AstrBot 配置携带唤醒前缀或指令前缀）：
 
@@ -56,7 +69,7 @@
 
 ---
 
-## 配置说明
+## ⚙️ 配置说明
 
 在 AstrBot 管理面板的「插件配置」中可可视化调整以下分组（定义见 [`_conf_schema.json`](_conf_schema.json)）：
 
@@ -88,7 +101,7 @@
 
 ---
 
-## 测试验证
+## 🧪 测试验证
 
 ### 离线单元测试
 
@@ -112,14 +125,14 @@ ASTRBOT_APP_ROOT=/path/to/AstrBot/backend/app python -u tests/manual_plugin_inte
 
 ---
 
-## 技术文档
+## 📖 技术文档
 
 - [架构设计说明](docs/ARCHITECTURE.md)：自定义 Provider 接入设计、双 Harness 职责边界与端到端交互时序。
 - [日志与可观测性说明](docs/OBSERVABILITY.md)：日志分级、脱敏原则、关键耗时指标与常见故障排查。
 
 ---
 
-## 合规与免责声明
+## 🛡️ 合规与免责声明
 
 1. **第三方独立项目**：本插件为社区独立开发的第三方 AstrBot 插件，与 AstrBot 官方团队以及 Google / Antigravity 官方无任何隶属、授权或背书关系。
 2. **协议与凭据边界**：本插件仅调用用户本机已安装的官方 Antigravity CLI 提供的标准 ACP 接口，不绕过任何身份验证、配额限制或安全策略；所有 OAuth 凭据均由官方 CLI 本地管理，插件不收集、复制或向任何第三方服务器上传用户凭据与对话数据。
@@ -129,6 +142,6 @@ ASTRBOT_APP_ROOT=/path/to/AstrBot/backend/app python -u tests/manual_plugin_inte
 
 ---
 
-## 开源协议
+## 📄 开源协议
 
 本项目基于 [MIT License](LICENSE) 开源。
