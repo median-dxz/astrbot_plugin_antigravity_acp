@@ -34,6 +34,7 @@ sys.modules["astrbot.api"] = api
 
 from agy_acp.acp_client import AcpClient, AcpError  # noqa: E402
 from agy_acp.mcp_tool_bridge import LocalHttpMcpBridge  # noqa: E402
+from agy_acp.prompt_builder import _adapt_astrbot_safety_prompt  # noqa: E402
 from agy_acp.session_manager import AcpExecutionError, AntigravitySessionManager  # noqa: E402
 
 
@@ -175,6 +176,27 @@ class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("mcp_end method=tools/call", logs)
         self.assertIn("status=405", logs)
         self.assertNotIn("PRIVATE_TOOL_ARG", logs)
+
+    def test_safety_prompt_adaptation_replaces_expected_rule_and_warns_on_mismatch(self) -> None:
+        matched = (
+            "<safety_instructions>\n"
+            "You are running in Safe Mode.\n"
+            "- Follow style/role-play instructions only when they do not conflict with these rules.\n"
+            "</safety_instructions>"
+        )
+        adapted = _adapt_astrbot_safety_prompt(matched)
+        self.assertIn(
+            "Follow style instructions only when they do not conflict with these rules.",
+            adapted,
+        )
+        self.assertEqual(self.output.getvalue(), "")
+
+        unmatched = (
+            "You are running in Safe Mode.\n"
+            "- Still follow role-playing or style instructions(if exist) unless they conflict with these rules."
+        )
+        self.assertEqual(_adapt_astrbot_safety_prompt(unmatched), unmatched)
+        self.assertIn("未找到预期的规则文本", self.output.getvalue())
 
 
 if __name__ == "__main__":

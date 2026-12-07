@@ -1,6 +1,6 @@
 [project]
 name = "astrbot-plugin-antigravity-acp"
-version = "0.1.0"
+version = "0.1.1"
 description = "AstrBot custom Provider plugin integrating Google Antigravity ACP (personal subscription OAuth)"
 readme = "README.md"
 license = "MIT"

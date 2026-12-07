@@ -6,12 +6,12 @@
 
 **轻量、无侵入的 AstrBot Provider 插件 —— 通过本机官方 `agy acp` 协议直连 Google Antigravity 个人订阅模型，简洁打通 AstrBot 与 Antigravity 双 Harness 协同。**
 
-[![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.16.0%2C%3C5-7C3AED?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
+[![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.29.2%2C%3C5-7C3AED?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
 [![Python](https://img.shields.io/badge/Python-3.12+-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Protocol](https://img.shields.io/badge/Protocol-ACP%20%2B%20MCP-0EA5E9?style=flat-square)](docs/ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
 
-[核心特性](#-核心特性) · [架构一览](#-轻量架构一览) · [快速开始](#-快速开始) · [管理指令](#-管理指令) · [配置说明](#-配置说明) · [技术文档](#-技术文档) · [合规声明](#-合规与免责声明)
+[核心特性](#-核心特性) · [架构一览](#-轻量架构一览) · [快速开始](#-快速开始) · [管理指令](#-管理指令) · [配置说明](#-配置说明) · [技术文档](#-技术文档) · [更新日志](CHANGELOG.md) · [合规声明](#-合规与免责声明)
 
 </div>
 
@@ -49,7 +49,7 @@ AstrBot (外层)                          Antigravity ACP (内层)
 
 - 已安装支持 `agy acp` 的 **Google Antigravity CLI**（在系统 `PATH` 中，或在配置里指定完整路径）。
 - 拥有有效的 Google Antigravity 个人订阅账号。
-- AstrBot `>=4.16.0,<5`（Python `>=3.12`）。
+- AstrBot `>=4.29.2,<5`（Python `>=3.12`）。
 
 ### 2. 安装与启用
 
@@ -108,6 +108,7 @@ ASTRBOT_APP_ROOT=/path/to/AstrBot/backend/app python -u tests/manual_plugin_inte
 
 - [架构设计说明](docs/ARCHITECTURE.md)：自定义 Provider 接入、双 Harness 职责边界与端到端交互时序。
 - [日志与可观测性说明](docs/OBSERVABILITY.md)：日志分级、脱敏边界、耗时指标与常见问题排查。
+- [更新日志](CHANGELOG.md)：各版本功能变更、规范适配与兼容性记录。
 
 ---
 
