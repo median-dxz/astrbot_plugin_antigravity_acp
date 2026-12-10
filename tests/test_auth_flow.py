@@ -47,6 +47,16 @@ class ProviderBase:
 class StarBase:
     def __init__(self, context):
         self.context = context
+        self._kv: dict[str, object] = {}
+
+    async def get_kv_data(self, key, default=None):
+        return self._kv.get(key, default)
+
+    async def put_kv_data(self, key, value):
+        self._kv[key] = value
+
+    async def delete_kv_data(self, key):
+        self._kv.pop(key, None)
 
 
 class Response(types.SimpleNamespace):
@@ -142,6 +152,7 @@ acp_client_mod = importlib.import_module(f"{pkg_name}.agy_acp.acp_client")
 AcpError = acp_client_mod.AcpError
 AntigravitySessionManager = session_manager_mod.AntigravitySessionManager
 AcpAuthenticationRequiredError = session_manager_mod.AcpAuthenticationRequiredError
+CompatibilityStatus = session_manager_mod.CompatibilityStatus
 AntigravityACPPlugin = main_mod.AntigravityACPPlugin
 
 
@@ -228,15 +239,13 @@ class AuthFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_warmup_skips_cleanly_when_unauthenticated(self) -> None:
         """warmup_ephemeral catches AcpAuthenticationRequiredError and exits quietly."""
         self.manager.ensure_started = AsyncMock()
-        self.manager.check_login = AsyncMock()
-        self.manager.pool.refill_pool = AsyncMock(
+        self.manager.check_login = AsyncMock(
             side_effect=AcpAuthenticationRequiredError("auth required")
         )
 
         await self.manager.warmup_ephemeral()
         self.manager.ensure_started.assert_awaited_once()
-        self.manager.pool.refill_pool.assert_awaited_once()
-        self.manager.check_login.assert_not_awaited()
+        self.manager.check_login.assert_awaited_once()
 
     async def test_reload_checks_login_without_using_cached_tier(self) -> None:
         self.manager.tier_info = {"name": "stale"}
@@ -246,7 +255,6 @@ class AuthFlowTests(unittest.IsolatedAsyncioTestCase):
             request=AsyncMock(return_value={"_meta": {"antigravity": {"tier": {"name": "current"}}}}),
         )
         self.manager._client = client
-        self.manager.pool.refill_pool = AsyncMock()
         self.manager.authenticate = AsyncMock()
 
         await self.manager.warmup_ephemeral()
@@ -274,13 +282,46 @@ class AuthFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.auth_url, "https://accounts.google.com/test-probe")
 
     async def test_check_login_reports_tier_when_authenticated(self) -> None:
-        """check_login returns tier_info when already authenticated."""
+        """check_login returns tier_info and model_select_options when already populated."""
         self.manager.tier_info = {"name": "Google AI Ultra", "description": "Active subscription"}
+        self.manager.model_select_options = [{"value": "gemini-4-hydrogen"}]
         self.manager._client = types.SimpleNamespace(running=True, request=AsyncMock())
         result = await self.manager.check_login()
         self.assertTrue(result.authenticated)
         self.assertEqual(result.tier_name, "Google AI Ultra")
         self.assertIsNone(result.error_code)
+
+    async def test_star_kv_adapter_and_commands_display_compatibility(self) -> None:
+        """AntigravityACPPlugin binds Star KV storage and surfaces compatibility in /agy status|auth."""
+        plugin = AntigravityACPPlugin.__new__(AntigravityACPPlugin)
+        StarBase.__init__(plugin, context=None)
+        plugin.runtime = self.manager
+        adapter = main_mod._StarKVStoreAdapter(plugin)
+        await adapter.put("k", {"v": 1})
+        self.assertEqual(await adapter.get("k"), {"v": 1})
+        await adapter.delete("k")
+        self.assertIsNone(await adapter.get("k"))
+
+        self.manager.compatibility = CompatibilityStatus(
+            compatible=True,
+            degraded=True,
+            acp_version="1.5.10",
+            supports_resume=False,
+            supports_close=False,
+            message="已降级，建议执行 agy update",
+        )
+        self.manager.check_login = AsyncMock(
+            return_value=session_manager_mod.LoginCheckResult(
+                authenticated=True, tier_name="Pro", acp_version="1.5.10"
+            )
+        )
+        event = types.SimpleNamespace(plain_result=lambda text: text)
+        status_out = [r async for r in plugin.agy_status(event)][0]
+        auth_out = [r async for r in plugin.agy_auth(event)][0]
+        self.assertIn("降级兼容", status_out)
+        self.assertIn("agy update", status_out)
+        self.assertIn("兼容性提示", auth_out)
+        self.assertIn("agy update", auth_out)
 
 
 if __name__ == "__main__":

@@ -61,7 +61,6 @@ class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
             manager.guard.workspace_root = Path(directory)
             manager.guard.enable_astrbot_mcp_bridge = False
             manager.default_thinking_effort = "low"
-            manager.pool.warm_target_size = 0
             client = AcpClient(manager._on_notification, manager._on_request, lambda _: None)
             client._proc = types.SimpleNamespace(returncode=None, pid=12345)
             manager._client = client

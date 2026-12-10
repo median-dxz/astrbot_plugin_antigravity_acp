@@ -5,7 +5,7 @@
 
 **通过 Google 官方 Antigravity CLI 的 ACP 协议直连个人订阅模型 —— 极简轻量、无侵入的 AstrBot 与 Antigravity 双 Harness 协议桥接插件。**
 
-<p align="right"><em>—— 由最伟大最可爱的大模型 Gemini 编写！</em></p>
+<p align="right"><em>—— 为最伟大最可爱的大模型 Gemini 编写！</em></p>
 
 [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.29.2%2C%3C5-7C3AED?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
 [![Python](https://img.shields.io/badge/Python-3.12+-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
@@ -23,7 +23,7 @@
 - **🪶 极简零侵入接入**：纯 Python 标准 AstrBot 插件，不修改 AstrBot Core / Desktop 源码；注册为自定义 `Provider`（`Antigravity ACP` / `Google Antigravity (ACP)`）并保持 `runner_type = "local"`，完整保留 AstrBot 原生 Persona 人格、会话持久化与插件钩子。
 - **🔌 直连官方 `agy acp` 协议**：直接复用本机已安装的 Google Antigravity CLI，通过标准 ACP（JSON-RPC 2.0 over stdio）接入个人订阅模型，无需外部中转服务、不托管或复制登录凭据。
 - **🔗 轻量进程内 HTTP MCP 桥**：在插件同进程启动仅监听 `127.0.0.1` 的微型 HTTP MCP 端点，无缝把 AstrBot `@llm_tool` 生态工具暴露给 Antigravity 内循环调用，同时自动过滤重复的内置搜索/计算机工具。
-- **⚡ 会话缓存复用与增量人设同步**：固定人设（Persona）与可选 `<identity_override>` 仅在新建会话时注入一次，每轮变化的时间/RAG/记忆增量补发；配合单进程预热会话池，连续多轮直接复用同一 ACP Session，兼顾低延迟与缓存命中。
+- **⚡ 持久化恢复与双端压缩协同**：采用 AstrBot 标准 KV 持久化映射并通过 ACP `session/resume` 跨重启续接原会话；实时校验历史长度与首尾摘要，仅在检测到失同步时清理旧对话、通过独立临时会话压缩超长历史并执行 UTF-8 字节安全截断保护，日常对话直接依托服务端缓存与 AGY 原生 `AutoCompact`。
 - **🔒 独立 Profile 与最小权限沙箱**：自动使用插件独立 `--gemini-dir` 目录，不干扰日常 CLI 配置；默认关闭命令执行、文件只读限定工作区，所有权限均可在 AstrBot WebUI 中直观开关。
 
 ## 📌 可以做什么与不会做什么
@@ -31,7 +31,8 @@
 ### ✅ 它可以做什么
 
 - **直接添加 ACP 模型提供商**：在 AstrBot「服务提供商」里开箱即用添加 `Google Antigravity (ACP)`，直接添加模型。
-- **单进程会话池复用，极速响应、低内存占用**：后台常驻单个 `agy acp` 进程并预热空闲会话，多轮对话直接复用，无需每轮冷启动。
+- **跨重启恢复与低开销复用**：常驻单个 `agy acp` 进程并通过 AstrBot 标准 KV 存储持久化会话映射，进程重启或重载后自动调用 `session/resume` 续接多轮轨迹，并热更新本地 MCP 桥端口。
+- **自动版本兼容检测与降级保护**：启动握手时校验 `agy` 版本与 `session/resume` / `session/close` 协议能力；老版本缺失恢复能力时自动降级并告警，过低或不支持 ACP 的 CLI 会直接拦截并提示执行 `agy update`。
 - **同时用上 AGY 原生能力 + AstrBot 工具生态**：一边享受 Antigravity 原生 Google 联网搜索与多步推理循环，一边通过极简本地 MCP 桥无缝调用 AstrBot 定时任务、知识库和第三方 `@llm_tool` 插件。
 - **把权限交回给你掌控**：文件读写、终端命令、联网搜索、子代理全部做成 WebUI 可视化开关，默认最小权限运行。
 
@@ -60,7 +61,7 @@ AstrBot (外层)                          Antigravity ACP (内层)
 
 ### 1. 前置条件
 
-- 已安装支持 `agy acp` 的 **Google Antigravity CLI**（在系统 `PATH` 中，或在配置里指定完整路径）。
+- 已安装支持 `agy acp` 的 **Google Antigravity CLI**（建议 `>= 1.5.20` 以完整支持 `session/resume` 与 `session/close`，最低要求 `>= 1.5.0`；在系统 `PATH` 中，或在配置里指定完整路径）。
 - 拥有有效的 Google Antigravity 个人订阅账号。
 - AstrBot `>=4.29.2,<5`（Python `>=3.12`）。
 
@@ -80,9 +81,9 @@ AstrBot (外层)                          Antigravity ACP (内层)
 
 | 指令 | 说明 |
 | :--- | :--- |
-| `/agy status` | 查看 ACP 运行状态、订阅层级、MCP 端口、Profile 路径与沙箱策略 |
+| `/agy status` | 查看 ACP 运行状态、版本兼容性、订阅层级、MCP 端口、Profile 路径与会话统计 |
 | `/agy models` | 拉取并列出当前账号可用模型与配置选项 |
-| `/agy auth` | 检查当前 ACP 登录与订阅状态 |
+| `/agy auth` | 检查当前 ACP 登录、订阅层级与版本兼容状态 |
 | `/agy login [--abort]` | 发起当前插件 profile 的官方 OAuth 登录（`--abort` 取消等待） |
 
 ## ⚙️ 配置说明
@@ -93,7 +94,7 @@ AstrBot (外层)                          Antigravity ACP (内层)
 | :--- | :--- | :--- |
 | **模型与推理**<br/>`model_settings` | `default_thinking_effort`<br/>`stream_thoughts` | 默认思考深度 `high`（`low`/`medium`/`high`/`max`）<br/>是否流式转发思考过程（默认 `false`） |
 | **工具与沙箱**<br/>`harness_permissions` | `enable_agy_web_search`<br/>`enable_astrbot_mcp_bridge`<br/>`workspace_root`<br/>`file_access_policy`<br/>`shell_execution_policy` | 开启 AGY 原生搜索（默认 `true`）<br/>开启本地 MCP 桥（默认 `true`）<br/>沙箱工作区根目录（留空默认使用插件数据目录下的 `workspace`）<br/>默认 `readonly_workspace`<br/>默认 `disabled`（支持 `allowlist_only` 白名单） |
-| **人格与会话**<br/>`persona_and_session` | `suppress_coding_persona`<br/>`max_session_turns_before_compact` | 注入 `<identity_override>` 优先遵循 AstrBot 人格（默认 `true`）<br/>单 Session 最大连续轮数（默认 `50`） |
+| **人格与会话**<br/>`persona_and_session` | `suppress_coding_persona` | 注入 `<identity_override>` 优先遵循 AstrBot 人格（默认 `true`）；历史同步与压缩策略已改为全自动双端协同 |
 | **进程与网络**<br/>`runtime_and_proxy` | `command` / `args`<br/>`proxy_url` | 默认 `agy` + `["acp"]`（自动附加独立 profile）<br/>可选 HTTP 代理（默认留空禁用，可按需填写如 `http://127.0.0.1:7890`） |
 
 ## 🧪 测试验证

@@ -4,6 +4,8 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import suppress
 
+from typing import Any
+
 from astrbot.api import AstrBotConfig, FunctionTool, logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.api.provider import ProviderRequest
@@ -22,6 +24,22 @@ from .provider import (
 )
 
 
+class _StarKVStoreAdapter:
+    """Adapt AstrBot Star PluginKVStoreMixin methods to SessionKVStore."""
+
+    def __init__(self, star: Star) -> None:
+        self._star = star
+
+    async def get(self, key: str, default: Any = None) -> Any:
+        return await self._star.get_kv_data(key, default)
+
+    async def put(self, key: str, value: Any) -> None:
+        await self._star.put_kv_data(key, value)
+
+    async def delete(self, key: str) -> None:
+        await self._star.delete_kv_data(key)
+
+
 class AntigravityACPPlugin(Star):
     """Lifecycle and command manager for the Google Antigravity ACP Provider."""
 
@@ -33,12 +51,14 @@ class AntigravityACPPlugin(Star):
         super().__init__(context)
         self.config = config
         self.runtime = get_runtime_manager()
+        kv_store = _StarKVStoreAdapter(self) if hasattr(self, "get_kv_data") else None
         self.runtime.configure(
             config,
             star_context=context,
             data_root=StarTools.get_data_dir("astrbot_plugin_antigravity_acp"),
+            kv_store=kv_store,
         )
-        logger.info("Plugin loaded. Warming up ACP daemon and session pool asynchronously...")
+        logger.info("Plugin loaded. Checking ACP daemon compatibility and login state asynchronously...")
         self.runtime.start_warmup()
 
     def _is_using_antigravity_provider(self, event: AstrMessageEvent) -> bool:
@@ -82,11 +102,12 @@ class AntigravityACPPlugin(Star):
         lines = [
             f"- 守护进程: {'运行中' if st.get('running') else '否 (惰性启动)'}",
             f"- ACP 版本: {st.get('version')}",
+            f"- 协议兼容性: {st.get('compatibility_status')}（{st.get('compatibility_message')}）",
             f"- CLI 启动命令: {st.get('command')} {' '.join(st.get('args', []))}",
             f"- 插件专用 Profile: {st.get('profile')}",
             f"- 订阅层级: {st.get('tier')}",
             f"- 默认思考深度: {st.get('default_thinking_effort')}",
-            f"- 活跃会话数: {st.get('active_sessions')}",
+            f"- 活跃会话数: {st.get('active_sessions')}（已持久化: {st.get('persisted_sessions', 0)}）",
             f"- 本地 MCP 桥接端口: {st.get('mcp_port') or '未启动'}",
             f"- 终端命令沙盒: {st.get('shell_policy')}",
             f"- 文件访问沙盒: {st.get('file_policy')}",
@@ -129,10 +150,15 @@ class AntigravityACPPlugin(Star):
             yield event.plain_result(f"检查认证状态失败：{exc}")
             return
         if result.authenticated:
+            compat = self.runtime.compatibility
+            compat_line = ""
+            if not compat.compatible or compat.degraded:
+                compat_line = f"\n- 兼容性提示: {compat.message}"
             display = (
                 f"- 登录状态: 正常\n"
                 f"- 订阅层级: {result.tier_name or '默认'}\n"
                 f"- ACP 版本: {result.acp_version or '未知'}"
+                f"{compat_line}"
             )
         elif result.error_code == -32000:
             auth_tip = f"\n- 授权链接: {result.auth_url}" if result.auth_url else ""
@@ -143,7 +169,12 @@ class AntigravityACPPlugin(Star):
             )
         else:
             prefix = f"ACP 错误 [{result.error_code}]: " if result.error_code is not None else ""
-            display = f"- 登录状态: 检查失败\n- 错误信息: {prefix}{result.error_message}"
+            compat_tip = (
+                f"\n- 兼容性状态: {self.runtime.compatibility.message}"
+                if not self.runtime.compatibility.compatible
+                else ""
+            )
+            display = f"- 登录状态: 检查失败\n- 错误信息: {prefix}{result.error_message}{compat_tip}"
         yield event.plain_result(display)
 
     @filter.permission_type(filter.PermissionType.ADMIN)

@@ -1,17 +1,40 @@
-"""Session entry, lifecycle tracking, and pre-warmed session pool for Antigravity ACP."""
+"""Session entry, standard KV persistence, and history sync tracking for Antigravity ACP."""
 
 from __future__ import annotations
 
 import asyncio
-import itertools
-from contextlib import suppress
-from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
-from astrbot.api import logger
+from .prompt_builder import history_head_hash, history_tail_hash
 
-from .prompt_builder import history_head_hash
+PERSIST_KEY = "acp_session_bindings_v1"
+
+
+class SessionKVStore(Protocol):
+    """Minimal async KV persistence interface backed by AstrBot PluginKVStoreMixin."""
+
+    async def get(self, key: str, default: Any = None) -> Any: ...
+
+    async def put(self, key: str, value: Any) -> None: ...
+
+    async def delete(self, key: str) -> None: ...
+
+
+class _MemoryKVStore:
+    """In-memory fallback KV store for standalone tests outside AstrBot Star."""
+
+    def __init__(self) -> None:
+        self._data: dict[str, Any] = {}
+
+    async def get(self, key: str, default: Any = None) -> Any:
+        return self._data.get(key, default)
+
+    async def put(self, key: str, value: Any) -> None:
+        self._data[key] = value
+
+    async def delete(self, key: str) -> None:
+        self._data.pop(key, None)
 
 
 @dataclass
@@ -22,11 +45,10 @@ class SessionEntry:
     baseline_system_prompt: str
     last_history_len: int
     last_history_head_hash: str
+    last_history_tail_hash: str = ""
     turn_count: int = 0
     model: str = ""
     thinking_level: str = ""
-    is_prewarmed: bool = False
-    mcp_session_key: str = ""
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     thinking_config_id: str = "thinking_level"
     thinking_options: list[str] = field(default_factory=list)
@@ -38,162 +60,170 @@ class SessionEntry:
         self.thinking_level = values.get(self.thinking_config_id, "")
         self.thinking_options = [
             choice["value"]
-            for option in config_options if option["id"] == self.thinking_config_id
+            for option in config_options
+            if option["id"] == self.thinking_config_id
             for choice in option.get("options", [])
         ]
 
+    def to_record(self) -> dict[str, Any]:
+        return {
+            "session_key": self.session_key,
+            "acp_session_id": self.acp_session_id,
+            "conversation_id": self.conversation_id,
+            "baseline_system_prompt": self.baseline_system_prompt,
+            "last_history_len": self.last_history_len,
+            "last_history_head_hash": self.last_history_head_hash,
+            "last_history_tail_hash": self.last_history_tail_hash,
+            "turn_count": self.turn_count,
+            "model": self.model,
+            "thinking_level": self.thinking_level,
+            "thinking_config_id": self.thinking_config_id,
+        }
+
+    @classmethod
+    def from_record(cls, session_key: str, data: dict[str, Any]) -> SessionEntry:
+        return cls(
+            session_key=str(data.get("session_key") or session_key),
+            acp_session_id=str(data["acp_session_id"]),
+            conversation_id=data.get("conversation_id"),
+            baseline_system_prompt=str(data.get("baseline_system_prompt") or ""),
+            last_history_len=int(data.get("last_history_len") or 0),
+            last_history_head_hash=str(data.get("last_history_head_hash") or ""),
+            last_history_tail_hash=str(data.get("last_history_tail_hash") or ""),
+            turn_count=int(data.get("turn_count") or 0),
+            model=str(data.get("model") or ""),
+            thinking_level=str(data.get("thinking_level") or ""),
+            thinking_config_id=str(data.get("thinking_config_id") or "thinking_level"),
+        )
+
+
+def check_history_sync(
+    entry: SessionEntry | dict[str, Any],
+    conversation_id: str | None,
+    history: list[dict[str, Any]],
+) -> tuple[bool, str]:
+    """Verify whether the AstrBot conversation history is still in sync with an ACP session."""
+    if isinstance(entry, dict):
+        entry_cid = entry.get("conversation_id")
+        turn_count = int(entry.get("turn_count") or 0)
+        last_len = int(entry.get("last_history_len") or 0)
+        last_head = str(entry.get("last_history_head_hash") or "")
+        last_tail = str(entry.get("last_history_tail_hash") or "")
+    else:
+        entry_cid = entry.conversation_id
+        turn_count = entry.turn_count
+        last_len = entry.last_history_len
+        last_head = entry.last_history_head_hash
+        last_tail = entry.last_history_tail_hash
+
+    if entry_cid != conversation_id:
+        return False, "conversation_changed"
+    if not history and turn_count > 0:
+        return False, "history_cleared"
+    if len(history) < last_len:
+        return False, "history_shortened"
+    if last_head and history and history_head_hash(history) != last_head:
+        return False, "history_head_changed"
+    if (
+        turn_count > 0
+        and history
+        and len(history) == last_len
+        and last_tail
+        and history_tail_hash(history) == last_tail
+    ):
+        return False, "history_reverted"
+    return True, "ok"
+
 
 class SessionPool:
-    """Manages active ACP sessions and a background pre-warmed session pool."""
+    """Manages active ACP session mappings and persistent session bindings."""
 
-    def __init__(self, max_turns: int = 50, warm_target_size: int = 2) -> None:
-        self.max_session_turns_before_compact = max(1, max_turns)
-        self.warm_target_size = max(0, warm_target_size)
+    def __init__(self, kv_store: SessionKVStore | None = None) -> None:
         self._sessions: dict[str, SessionEntry] = {}
-        self._warm_pool: list[SessionEntry] = []
-        self._pool_lock = asyncio.Lock()
-        self._refill_lock = asyncio.Lock()
-        self._refill_task: asyncio.Task[None] | None = None
-        self._warm_ids = itertools.count()
+        self._persisted: dict[str, dict[str, Any]] = {}
+        self._kv_store: SessionKVStore = kv_store if kv_store is not None else _MemoryKVStore()
+        self._loaded = False
+        self._load_lock = asyncio.Lock()
+        self._persist_lock = asyncio.Lock()
+        self._key_locks: dict[str, asyncio.Lock] = {}
 
-    async def stop_refill(self) -> None:
-        task = self._refill_task
-        self._refill_task = None
-        if task is not None and not task.done():
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-
-    def _schedule_refill(
-        self, create_fn: Callable[..., Coroutine[Any, Any, SessionEntry]]
-    ) -> None:
-        if len(self._warm_pool) >= self.warm_target_size:
-            return
-        if self._refill_task is None or self._refill_task.done():
-            self._refill_task = asyncio.create_task(self.refill_pool(create_fn))
-            self._refill_task.add_done_callback(self._refill_finished)
-
-    @staticmethod
-    def _refill_finished(task: asyncio.Task[None]) -> None:
-        if not task.cancelled() and (error := task.exception()) is not None:
-            logger.error("ACP background refill failed", exc_info=(type(error), error, error.__traceback__))
+    def set_kv_store(self, kv_store: SessionKVStore | None) -> None:
+        if kv_store is not None and kv_store is not self._kv_store:
+            self._kv_store = kv_store
+            self._loaded = False
+            self._persisted = {}
 
     def __len__(self) -> int:
         return len(self._sessions)
 
+    @property
+    def persisted_count(self) -> int:
+        return len(self._persisted)
+
+    def get_key_lock(self, session_key: str) -> asyncio.Lock:
+        lock = self._key_locks.get(session_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._key_locks[session_key] = lock
+        return lock
+
     def get(self, session_key: str) -> SessionEntry | None:
         return self._sessions.get(session_key)
+
+    def put(self, entry: SessionEntry) -> None:
+        self._sessions[entry.session_key] = entry
 
     def remove(self, session_key: str) -> SessionEntry | None:
         return self._sessions.pop(session_key, None)
 
     def clear(self) -> None:
+        """Clear in-memory active handles (preserving persisted bindings for resume)."""
         self._sessions.clear()
-        self._warm_pool.clear()
 
-    def should_rebuild_session(
-        self,
-        entry: SessionEntry,
-        conversation_id: str | None,
-        history: list[dict[str, Any]],
-        *,
-        is_ephemeral: bool = False,
-    ) -> bool:
-        if is_ephemeral:
-            return entry.turn_count >= self.max_session_turns_before_compact
-        if entry.conversation_id != conversation_id:
-            return True
-        if entry.turn_count >= self.max_session_turns_before_compact:
-            return True
-        # If user explicitly cleared conversation history (e.g. /clear), rebuild ACP session
-        if not history and entry.turn_count > 0:
-            return True
-        return False
-
-    async def acquire_session(
-        self,
-        session_key: str,
-        conversation_id: str | None,
-        system_prompt: str,
-        history: list[dict[str, Any]],
-        *,
-        is_ephemeral: bool,
-        create_fn: Callable[..., Coroutine[Any, Any, SessionEntry]],
-    ) -> tuple[SessionEntry, str]:
-        """Acquire a usable session.
-
-        Returns (entry, source), where source is 'reused', 'prewarmed', or 'created'.
-        """
-        entry = self._sessions.get(session_key)
-        if entry is not None and not self.should_rebuild_session(
-            entry, conversation_id, history, is_ephemeral=is_ephemeral
-        ):
-            return entry, "reused"
-
-        # Session needs creation or rebuild. Try pulling from the pre-warmed pool first!
-        # Pre-warmed pool is reserved strictly for real user sessions, not ephemeral background tasks
-        can_use_prewarmed = not is_ephemeral
-        async with self._pool_lock:
-            if can_use_prewarmed and self._warm_pool:
-                prewarmed_entry = self._warm_pool.pop(0)
-                prewarmed_entry.session_key = session_key
-                prewarmed_entry.conversation_id = conversation_id
-                prewarmed_entry.baseline_system_prompt = system_prompt
-                prewarmed_entry.last_history_len = len(history)
-                prewarmed_entry.last_history_head_hash = history_head_hash(history)
-                prewarmed_entry.is_prewarmed = False
-                self._sessions[session_key] = prewarmed_entry
-                logger.debug(
-                    "[Antigravity ACP] Acquired pre-warmed session: sid=%s, bound_to=%s (latency=0ms)",
-                    prewarmed_entry.acp_session_id[:8],
-                    session_key,
-                )
-                # Background replenish
-                self._schedule_refill(create_fn)
-                return prewarmed_entry, "prewarmed"
-
-        # No compatible idle session is available; create on demand.
-        logger.debug(
-            "[Antigravity ACP] Pre-warmed pool missed or bypass (pool_size=%d, history_len=%d). Creating on-demand ACP session...",
-            len(self._warm_pool),
-            len(history),
-        )
-        new_entry = await create_fn(
-            session_key=session_key,
-            conversation_id=conversation_id,
-            system_prompt=system_prompt,
-            history=history,
-            include_mcp=not is_ephemeral,
-        )
-        self._sessions[session_key] = new_entry
-        # Background replenish
-        self._schedule_refill(create_fn)
-        return new_entry, "created"
-
-    async def refill_pool(
-        self,
-        create_fn: Callable[..., Coroutine[Any, Any, SessionEntry]],
-    ) -> None:
-        """Asynchronously replenish the warm pool to target size."""
-        if len(self._warm_pool) >= self.warm_target_size:
+    async def ensure_loaded(self) -> None:
+        if self._loaded:
             return
+        async with self._load_lock:
+            if self._loaded:
+                return
+            raw = await self._kv_store.get(PERSIST_KEY, {})
+            if isinstance(raw, dict):
+                self._persisted = {
+                    str(k): dict(v)
+                    for k, v in raw.items()
+                    if isinstance(v, dict) and v.get("acp_session_id")
+                }
+            else:
+                self._persisted = {}
+            self._loaded = True
 
-        async with self._refill_lock:
-            while len(self._warm_pool) < self.warm_target_size:
-                logger.debug("Background pre-warming 1 idle ACP session...")
-                pool_key = f"__prewarmed_idle_{id(self)}_{next(self._warm_ids)}__"
-                idle_entry = await create_fn(
-                    session_key=pool_key,
-                    conversation_id=None,
-                    system_prompt="",
-                    history=[],
-                    include_mcp=True,
-                )
-                idle_entry.is_prewarmed = True
-                async with self._pool_lock:
-                    self._warm_pool.append(idle_entry)
-                logger.debug(
-                    "Pre-warmed idle ACP session ready (sid=%s, warm_pool_size=%d)",
-                    idle_entry.acp_session_id[:8],
-                    len(self._warm_pool),
-                )
+    def get_persisted(self, session_key: str) -> SessionEntry | None:
+        rec = self._persisted.get(session_key)
+        if not isinstance(rec, dict) or not rec.get("acp_session_id"):
+            return None
+        return SessionEntry.from_record(session_key, rec)
+
+    async def _flush_persisted(self) -> None:
+        await self._kv_store.put(PERSIST_KEY, dict(self._persisted))
+
+    async def save_entry(self, entry: SessionEntry) -> None:
+        await self.ensure_loaded()
+        async with self._persist_lock:
+            self._persisted[entry.session_key] = entry.to_record()
+            await self._flush_persisted()
+
+    async def delete_persisted(self, session_key: str) -> dict[str, Any] | None:
+        await self.ensure_loaded()
+        async with self._persist_lock:
+            removed = self._persisted.pop(session_key, None)
+            if removed is not None:
+                await self._flush_persisted()
+            return removed
+
+    async def clear_all(self, *, clear_persisted: bool = False) -> None:
+        self._sessions.clear()
+        if clear_persisted:
+            async with self._persist_lock:
+                self._persisted.clear()
+                self._loaded = True
+                await self._kv_store.delete(PERSIST_KEY)

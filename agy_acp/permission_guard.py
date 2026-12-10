@@ -71,6 +71,22 @@ class PermissionGuard:
         self.workspace_root.mkdir(parents=True, exist_ok=True)
         return self.workspace_root
 
+    @staticmethod
+    def all_disabled_tools() -> list[str]:
+        """Return every known built-in tool for isolated utility sessions (e.g. compression)."""
+        return list(
+            dict.fromkeys(
+                [
+                    "run_workflow",
+                    *WEB_TOOLS,
+                    *FILE_READ_TOOLS,
+                    *FILE_WRITE_TOOLS,
+                    *SHELL_TOOLS,
+                    *SUBAGENT_TOOLS,
+                ]
+            )
+        )
+
     def disabled_tools(self) -> list[str]:
         """Build `_meta.antigravity.disabledTools` for `session/new`."""
         # Always disable run_workflow so 1.4.5 does not write skills/system/run-workflow/SKILL.md

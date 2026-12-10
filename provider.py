@@ -22,7 +22,7 @@ from astrbot.core.provider.register import (
     register_provider_adapter,
 )
 
-from .agy_acp.session_manager import get_runtime_manager
+from .agy_acp.session_manager import AcpIncompatibleVersionError, get_runtime_manager
 
 PROVIDER_TYPE_NAME = "Antigravity ACP"
 PROVIDER_DEFAULT_ID = "antigravity-acp"
@@ -82,13 +82,13 @@ class AntigravityACPProvider(Provider):
             except Exception as exc:
                 logger.debug("Daemon not ready during get_models discovery: %s", exc)
 
-        # Model select options are returned upon session creation.
-        # If not populated yet, ensure at least one warm session is initialized to capture dynamic models.
+        # Model select options are populated upon session creation.
+        # If not populated yet, run a lightweight login/session probe to capture dynamic models.
         if not runtime_manager.model_select_options:
             try:
-                await runtime_manager.pool.refill_pool(runtime_manager._create_acp_session_wrapper)
+                await runtime_manager.check_login(require_models=True)
             except Exception as exc:
-                logger.debug("Warm pool initialization during get_models failed: %s", exc)
+                logger.debug("Model discovery probe during get_models failed: %s", exc)
 
         models: list[str] = []
 
@@ -225,6 +225,16 @@ class AntigravityACPProvider(Provider):
                 elif ctype == "final":
                     final_usage = self._build_token_usage(chunk.get("usage"))
         except Exception as exc:
+            if isinstance(exc, AcpIncompatibleVersionError) or (
+                "AcpIncompatibleVersionError" in type(exc).__name__
+            ):
+                logger.warning("Chat request rejected: incompatible Antigravity CLI version: %s", exc)
+                yield LLMResponse(
+                    role="err",
+                    completion_text=f"【Google Antigravity 兼容性提示】{exc}",
+                    is_chunk=False,
+                )
+                return
             err_code = getattr(exc, "code", None)
             is_unauth = (
                 err_code == -32000

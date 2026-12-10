@@ -148,16 +148,11 @@ class LocalHttpMcpBridge:
         self._latest_ctx = ctx
         return ctx
 
-    def bind_acp_session(
-        self, session_key: str, acp_session_id: str, *, mcp_session_key: str = ""
-    ) -> None:
+    def bind_acp_session(self, session_key: str, acp_session_id: str) -> None:
         ctx = self._by_session_key.get(session_key)
         if ctx is not None:
             ctx.acp_session_id = acp_session_id
             self._by_acp_session[acp_session_id] = ctx
-            if mcp_session_key:
-                # The agent keeps the MCP URL supplied when its idle session was built.
-                self._by_session_key[mcp_session_key] = ctx
 
     def _resolve_ctx(self, request: web.Request, params: dict[str, Any]) -> TurnToolContext | None:
         sid = request.query.get("sid")
@@ -184,9 +179,8 @@ class LocalHttpMcpBridge:
                 "sid": ctx.acp_session_id if ctx is not None else "-"}
         request[PERF_CONTEXT] = perf
         logger.debug(
-            "[ACP] mcp_start method=%s rpc=%s sid=%s url_is_warm=%s tools=%d",
+            "[ACP] mcp_start method=%s rpc=%s sid=%s tools=%d",
             method, perf["rpc"], perf["sid"],
-            request.query.get("sid", "").startswith("__prewarmed_idle_"),
             len(ctx.tools) if ctx is not None else 0,
         )
         if "id" not in msg:
@@ -198,7 +192,7 @@ class LocalHttpMcpBridge:
             result: dict[str, Any] = {
                 "protocolVersion": proto_ver,
                 "capabilities": {"tools": {"listChanged": True}},
-                "serverInfo": {"name": "astrbot_tools", "version": "0.1.2"},
+                "serverInfo": {"name": "astrbot_tools", "version": "0.2.0"},
             }
             return web.json_response({"jsonrpc": "2.0", "id": msg_id, "result": result})
 
