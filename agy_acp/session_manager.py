@@ -10,7 +10,7 @@ import time
 import uuid
 import webbrowser
 from collections.abc import AsyncGenerator
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1163,77 +1163,77 @@ class AntigravitySessionManager:
         model: str,
         trace_id: str,
     ) -> tuple[SessionEntry, str, str]:
-        """Acquire, resume, or rebuild a persistent chat session under per-key locking."""
-        async with self.pool.get_key_lock(session_key):
-            await self.pool.ensure_loaded()
-            stale_sids: list[str] = []
+        """Acquire, resume, or rebuild a persistent chat session (caller holds per-key lock)."""
+        await self.pool.ensure_loaded()
+        stale_sids: list[str] = []
 
-            # 1. Check active in-memory session
-            entry = self.pool.get(session_key)
-            if entry is not None:
-                in_sync, reason = check_history_sync(entry, conversation_id, history)
-                if in_sync:
-                    return entry, "reused", ""
-                logger.info(
-                    "[ACP] Rebuilding active session due to history desync: trace=%s key=%s reason=%s",
-                    trace_id,
-                    session_key,
-                    reason,
-                )
-                stale_sids.append(entry.acp_session_id)
-                self.pool.remove(session_key)
+        # 1. Check active in-memory session
+        entry = self.pool.get(session_key)
+        if entry is not None:
+            in_sync, reason = check_history_sync(entry, conversation_id, history)
+            if in_sync:
+                return entry, "reused", ""
+            logger.info(
+                "[ACP] Rebuilding active session due to history desync: trace=%s key=%s reason=%s",
+                trace_id,
+                session_key,
+                reason,
+            )
+            stale_sids.append(entry.acp_session_id)
+            self.pool.remove(session_key)
+            await self.pool.delete_persisted(session_key)
+            entry = None
+
+        # 2. Check KV-persisted session binding (across restarts / reloads)
+        persisted = self.pool.get_persisted(session_key)
+        if persisted is not None:
+            in_sync, reason = check_history_sync(persisted, conversation_id, history)
+            if in_sync and self.compatibility.supports_resume:
+                resumed = await self._resume_acp_session(persisted, trace_id=trace_id)
+                if resumed is not None:
+                    self.pool.put(resumed)
+                    return resumed, "resumed", ""
                 await self.pool.delete_persisted(session_key)
-                entry = None
-
-            # 2. Check KV-persisted session binding (across restarts / reloads)
-            persisted = self.pool.get_persisted(session_key)
-            if persisted is not None:
-                in_sync, reason = check_history_sync(persisted, conversation_id, history)
-                if in_sync and self.compatibility.supports_resume:
-                    resumed = await self._resume_acp_session(persisted, trace_id=trace_id)
-                    if resumed is not None:
-                        self.pool.put(resumed)
-                        return resumed, "resumed", ""
-                    await self.pool.delete_persisted(session_key)
+            else:
+                if not in_sync:
+                    logger.info(
+                        "[ACP] Persisted session desynced: trace=%s key=%s reason=%s",
+                        trace_id,
+                        session_key,
+                        reason,
+                    )
                 else:
-                    if not in_sync:
-                        logger.info(
-                            "[ACP] Persisted session desynced: trace=%s key=%s reason=%s",
-                            trace_id,
-                            session_key,
-                            reason,
-                        )
-                    else:
-                        logger.debug(
-                            "[ACP] Skipping session/resume because CLI is in degraded mode: key=%s",
-                            session_key,
-                        )
-                    stale_sids.append(persisted.acp_session_id)
-                    await self.pool.delete_persisted(session_key)
+                    logger.debug(
+                        "[ACP] Skipping session/resume because CLI is in degraded mode: key=%s",
+                        session_key,
+                    )
+                stale_sids.append(persisted.acp_session_id)
+                await self.pool.delete_persisted(session_key)
 
-            # 3. Clean up stale ACP conversations before creating replacement
-            for old_sid in dict.fromkeys(stale_sids):
-                await self._delete_acp_session(old_sid, trace_id=trace_id)
+        # 3. Clean up stale ACP conversations before creating replacement
+        for old_sid in dict.fromkeys(stale_sids):
+            await self._delete_acp_session(old_sid, trace_id=trace_id)
 
-            history_context = await self._prepare_history_context(
-                history,
-                sys_diff="",
-                current_user=current_user,
-                model=model,
-                trace_id=trace_id,
-            )
-            new_entry = await self._create_acp_session(
-                session_key=session_key,
-                conversation_id=conversation_id,
-                system_prompt=sys_prompt,
-                history=history,
-                include_mcp=True,
-                trace_id=trace_id,
-                purpose_origin="chat",
-            )
-            self.pool.put(new_entry)
-            source = "rebuilt" if stale_sids else "created"
-            return new_entry, source, history_context
+        history_context = await self._prepare_history_context(
+            history,
+            sys_diff="",
+            current_user=current_user,
+            model=model,
+            trace_id=trace_id,
+        )
+        new_entry = await self._create_acp_session(
+            session_key=session_key,
+            conversation_id=conversation_id,
+            system_prompt=sys_prompt,
+            history=history,
+            include_mcp=True,
+            trace_id=trace_id,
+            purpose_origin="chat",
+        )
+        # Do NOT put new_entry into the active pool until its first turn succeeds,
+        # so a failed first turn never leaves an uninitialized session that drops history.
+        source = "rebuilt" if stale_sids else "created"
+        return new_entry, source, history_context
 
     async def stream_turn(
         self,
@@ -1277,273 +1277,288 @@ class AntigravitySessionManager:
             else f"{session_id or ''}::{conversation_id or ''}"
         )
 
-        if not is_ephemeral:
-            self.mcp_bridge.bind_turn(
-                session_key,
-                func_tool,
-                event=event,
-                star_context=self.star_context,
-                enable_agy_web_search=self.guard.enable_agy_web_search,
-            )
-
-        t_acquire = time.perf_counter()
-        history_context = ""
-        if is_ephemeral:
-            history_context = await self._prepare_history_context(
-                history,
-                sys_diff="",
-                current_user=current_user,
-                model=resolved_model,
-                trace_id=trace_id,
-            )
-            entry = await self._create_acp_session(
-                session_key=session_key,
-                conversation_id=None,
-                system_prompt=sys_prompt,
-                history=history,
-                include_mcp=False,
-                trace_id=trace_id,
-                purpose_origin="ephemeral",
-            )
-            session_source = "ephemeral"
-        else:
-            entry, session_source, history_context = await self._acquire_persistent_session(
-                session_key=session_key,
-                conversation_id=conversation_id,
-                sys_prompt=sys_prompt,
-                history=history,
-                current_user=current_user,
-                model=resolved_model,
-                trace_id=trace_id,
-            )
-            self.mcp_bridge.bind_acp_session(session_key, entry.acp_session_id)
-
-        t_acquired = time.perf_counter()
-        logger.debug(
-            "[ACP] acquired trace=%s sid=%s kind=%s source=%s acquire_ms=%.1f cached_model=%s cached_thinking=%s",
-            trace_id,
-            entry.acp_session_id,
-            "ephemeral" if is_ephemeral else "chat",
-            session_source,
-            (t_acquired - t_acquire) * 1000,
-            entry.model,
-            entry.thinking_level,
-        )
-
-        try:
-            async with entry.lock:
-                t_locked = time.perf_counter()
-                await self._apply_model_and_thinking(
-                    client, entry, resolved_model, resolved_thinking, trace_id=trace_id
-                )
-                t_prep = time.perf_counter()
-                logger.debug(
-                    "[ACP] prepared trace=%s sid=%s runtime_ms=%.1f acquire_ms=%.1f lock_ms=%.1f config_ms=%.1f requested_model=%s requested_thinking=%s cached_model=%s cached_thinking=%s stream_thoughts=%s",
-                    trace_id,
-                    entry.acp_session_id,
-                    (t_ready - t0) * 1000,
-                    (t_acquired - t_acquire) * 1000,
-                    (t_locked - t_acquired) * 1000,
-                    (t_prep - t_locked) * 1000,
-                    resolved_model,
-                    resolved_thinking,
-                    entry.model,
-                    entry.thinking_level,
-                    self.stream_thoughts,
+        async with AsyncExitStack() as stack:
+            if not is_ephemeral:
+                await stack.enter_async_context(self.pool.get_key_lock(session_key))
+                self.mcp_bridge.bind_turn(
+                    session_key,
+                    func_tool,
+                    event=event,
+                    star_context=self.star_context,
+                    enable_agy_web_search=self.guard.enable_agy_web_search,
                 )
 
-                if session_source in {"created", "rebuilt", "ephemeral"}:
-                    dynamic_diff = ""
-                else:
-                    dynamic_diff = extract_dynamic_system_diff(
-                        entry.baseline_system_prompt, sys_prompt
+            t_acquire = time.perf_counter()
+            history_context = ""
+            if is_ephemeral:
+                history_context = await self._prepare_history_context(
+                    history,
+                    sys_diff="",
+                    current_user=current_user,
+                    model=resolved_model,
+                    trace_id=trace_id,
+                )
+                entry = await self._create_acp_session(
+                    session_key=session_key,
+                    conversation_id=None,
+                    system_prompt=sys_prompt,
+                    history=history,
+                    include_mcp=False,
+                    trace_id=trace_id,
+                    purpose_origin="ephemeral",
+                )
+                session_source = "ephemeral"
+            else:
+                entry, session_source, history_context = await self._acquire_persistent_session(
+                    session_key=session_key,
+                    conversation_id=conversation_id,
+                    sys_prompt=sys_prompt,
+                    history=history,
+                    current_user=current_user,
+                    model=resolved_model,
+                    trace_id=trace_id,
+                )
+                self.mcp_bridge.bind_acp_session(session_key, entry.acp_session_id)
+
+            t_acquired = time.perf_counter()
+            uncommitted_new_entry = (not is_ephemeral) and (
+                session_source in {"created", "rebuilt"}
+            )
+            logger.debug(
+                "[ACP] acquired trace=%s sid=%s kind=%s source=%s acquire_ms=%.1f cached_model=%s cached_thinking=%s",
+                trace_id,
+                entry.acp_session_id,
+                "ephemeral" if is_ephemeral else "chat",
+                session_source,
+                (t_acquired - t_acquire) * 1000,
+                entry.model,
+                entry.thinking_level,
+            )
+
+            try:
+                async with entry.lock:
+                    t_locked = time.perf_counter()
+                    await self._apply_model_and_thinking(
+                        client, entry, resolved_model, resolved_thinking, trace_id=trace_id
+                    )
+                    t_prep = time.perf_counter()
+                    logger.debug(
+                        "[ACP] prepared trace=%s sid=%s runtime_ms=%.1f acquire_ms=%.1f lock_ms=%.1f config_ms=%.1f requested_model=%s requested_thinking=%s cached_model=%s cached_thinking=%s stream_thoughts=%s",
+                        trace_id,
+                        entry.acp_session_id,
+                        (t_ready - t0) * 1000,
+                        (t_acquired - t_acquire) * 1000,
+                        (t_locked - t_acquired) * 1000,
+                        (t_prep - t_locked) * 1000,
+                        resolved_model,
+                        resolved_thinking,
+                        entry.model,
+                        entry.thinking_level,
+                        self.stream_thoughts,
                     )
 
-                blocks = build_prompt_blocks(
-                    current_user,
-                    dynamic_diff,
-                    history_context=history_context,
-                    image_urls=image_urls if not contexts else None,
-                    audio_urls=audio_urls if not contexts else None,
-                )
-
-                queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-                self._stream_queues[entry.acp_session_id] = queue
-                perf: dict[str, Any] = {
-                    "trace": trace_id,
-                    "started": t0,
-                    "prompt_started": time.perf_counter(),
-                    "first_update": None,
-                    "first": {},
-                    "yield_first": {},
-                    "counts": {},
-                }
-                self._turn_diagnostics[entry.acp_session_id] = perf
-                pending_message = ""
-
-                def translate_with_timing(update: dict[str, Any]) -> dict[str, Any] | None:
-                    nonlocal pending_message
-                    chunk = self._translate_update(update)
-                    if chunk is not None and chunk["type"] == "message":
-                        candidate = pending_message + chunk["text"]
-                        markers = (
-                            "⚠ Agent execution terminated due to error.",
-                            "⚠️ Agent execution terminated due to error.",
-                            "Agent execution terminated due to error.",
+                    if session_source in {"created", "rebuilt", "ephemeral"}:
+                        dynamic_diff = ""
+                    else:
+                        dynamic_diff = extract_dynamic_system_diff(
+                            entry.baseline_system_prompt, sys_prompt
                         )
-                        if any(candidate.lstrip().startswith(marker) for marker in markers):
-                            raise AcpExecutionError("AGY agent 执行失败。")
-                        if any(marker.startswith(candidate.lstrip()) for marker in markers):
-                            pending_message = candidate
-                            return None
-                        pending_message = ""
-                        chunk["text"] = candidate
-                    if chunk is not None and chunk["type"] not in perf["yield_first"]:
-                        now = time.perf_counter()
-                        perf["yield_first"][chunk["type"]] = now
-                        received = perf["first"].get(chunk["type"])
-                        logger.debug(
-                            "[ACP] manager_first_%s trace=%s sid=%s turn_ms=%.1f receive_to_yield_ms=%.1f",
-                            chunk["type"],
-                            trace_id,
-                            entry.acp_session_id,
-                            (now - t0) * 1000,
-                            (now - received) * 1000 if received is not None else -1,
-                        )
-                    return chunk
 
-                process = getattr(client, "_proc", None)
-                pid = getattr(process, "pid", None)
-                log_dir = self.data_root / "profile" / "antigravity-cli" / "log"
-                log_offsets = (
-                    {path: path.stat().st_size for path in log_dir.glob(f"*-{pid}.log")} if pid else {}
-                )
-                prompt_task = asyncio.create_task(
-                    client.request(
-                        "session/prompt",
-                        {"sessionId": entry.acp_session_id, "prompt": blocks},
-                        trace_id=trace_id,
-                        purpose="prompt:ephemeral" if is_ephemeral else "prompt:chat",
+                    blocks = build_prompt_blocks(
+                        current_user,
+                        dynamic_diff,
+                        history_context=history_context,
+                        image_urls=image_urls if not contexts else None,
+                        audio_urls=audio_urls if not contexts else None,
                     )
-                )
 
-                t_first_chunk: float | None = None
-                try:
-                    while not prompt_task.done():
-                        if abort_signal is not None and abort_signal.is_set():
-                            await client.notify(
-                                "session/cancel", {"sessionId": entry.acp_session_id}
+                    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+                    self._stream_queues[entry.acp_session_id] = queue
+                    perf: dict[str, Any] = {
+                        "trace": trace_id,
+                        "started": t0,
+                        "prompt_started": time.perf_counter(),
+                        "first_update": None,
+                        "first": {},
+                        "yield_first": {},
+                        "counts": {},
+                    }
+                    self._turn_diagnostics[entry.acp_session_id] = perf
+                    pending_message = ""
+
+                    def translate_with_timing(update: dict[str, Any]) -> dict[str, Any] | None:
+                        nonlocal pending_message
+                        chunk = self._translate_update(update)
+                        if chunk is not None and chunk["type"] == "message":
+                            candidate = pending_message + chunk["text"]
+                            markers = (
+                                "⚠ Agent execution terminated due to error.",
+                                "⚠️ Agent execution terminated due to error.",
+                                "Agent execution terminated due to error.",
                             )
-                            break
-                        get_task = asyncio.create_task(queue.get())
-                        done, _ = await asyncio.wait(
-                            {prompt_task, get_task},
-                            timeout=0.5,
-                            return_when=asyncio.FIRST_COMPLETED,
+                            if any(candidate.lstrip().startswith(marker) for marker in markers):
+                                raise AcpExecutionError("AGY agent 执行失败。")
+                            if any(marker.startswith(candidate.lstrip()) for marker in markers):
+                                pending_message = candidate
+                                return None
+                            pending_message = ""
+                            chunk["text"] = candidate
+                        if chunk is not None and chunk["type"] not in perf["yield_first"]:
+                            now = time.perf_counter()
+                            perf["yield_first"][chunk["type"]] = now
+                            received = perf["first"].get(chunk["type"])
+                            logger.debug(
+                                "[ACP] manager_first_%s trace=%s sid=%s turn_ms=%.1f receive_to_yield_ms=%.1f",
+                                chunk["type"],
+                                trace_id,
+                                entry.acp_session_id,
+                                (now - t0) * 1000,
+                                (now - received) * 1000 if received is not None else -1,
+                            )
+                        return chunk
+
+                    process = getattr(client, "_proc", None)
+                    pid = getattr(process, "pid", None)
+                    log_dir = self.data_root / "profile" / "antigravity-cli" / "log"
+                    log_offsets = (
+                        {path: path.stat().st_size for path in log_dir.glob(f"*-{pid}.log")}
+                        if pid
+                        else {}
+                    )
+                    prompt_task = asyncio.create_task(
+                        client.request(
+                            "session/prompt",
+                            {"sessionId": entry.acp_session_id, "prompt": blocks},
+                            trace_id=trace_id,
+                            purpose="prompt:ephemeral" if is_ephemeral else "prompt:chat",
                         )
-                        if get_task in done:
-                            update = get_task.result()
+                    )
+
+                    t_first_chunk: float | None = None
+                    try:
+                        while not prompt_task.done():
+                            if abort_signal is not None and abort_signal.is_set():
+                                await client.notify(
+                                    "session/cancel", {"sessionId": entry.acp_session_id}
+                                )
+                                break
+                            get_task = asyncio.create_task(queue.get())
+                            done, _ = await asyncio.wait(
+                                {prompt_task, get_task},
+                                timeout=0.5,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if get_task in done:
+                                update = get_task.result()
+                                if t_first_chunk is None:
+                                    t_first_chunk = time.perf_counter()
+                                chunk = translate_with_timing(update)
+                                if chunk is not None:
+                                    yield chunk
+                            else:
+                                get_task.cancel()
+
+                        while not queue.empty():
+                            update = queue.get_nowait()
                             if t_first_chunk is None:
                                 t_first_chunk = time.perf_counter()
                             chunk = translate_with_timing(update)
                             if chunk is not None:
                                 yield chunk
-                        else:
-                            get_task.cancel()
 
-                    while not queue.empty():
-                        update = queue.get_nowait()
-                        if t_first_chunk is None:
-                            t_first_chunk = time.perf_counter()
-                        chunk = translate_with_timing(update)
-                        if chunk is not None:
-                            yield chunk
+                        result = await prompt_task
+                        if result.get("error") or result.get("stopReason") in {"error", "failed"}:
+                            raise AcpExecutionError("AGY agent 返回执行失败状态。")
+                        if pending_message:
+                            yield {"type": "message", "text": pending_message}
+                        t_done = time.perf_counter()
+                        entry.turn_count += 1
+                        if not is_ephemeral:
+                            entry.last_history_len = len(history)
+                            if history:
+                                entry.last_history_head_hash = history_head_hash(history)
+                                entry.last_history_tail_hash = history_tail_hash(history)
+                            self.pool.put(entry)
+                            uncommitted_new_entry = False
+                            await self.pool.save_entry(entry)
 
-                    result = await prompt_task
-                    if result.get("error") or result.get("stopReason") in {"error", "failed"}:
-                        raise AcpExecutionError("AGY agent 返回执行失败状态。")
-                    if pending_message:
-                        yield {"type": "message", "text": pending_message}
-                    t_done = time.perf_counter()
-                    entry.turn_count += 1
-                    if not is_ephemeral:
-                        entry.last_history_len = len(history)
-                        if history:
-                            entry.last_history_head_hash = history_head_hash(history)
-                            entry.last_history_tail_hash = history_tail_hash(history)
-                        await self.pool.save_entry(entry)
+                        logger.info(
+                            "ACP turn completed: trace=%s source=%s model=%s thinking=%s first_text_ms=%.1f total_ms=%.1f",
+                            trace_id,
+                            session_source,
+                            entry.model,
+                            entry.thinking_level,
+                            (perf["first"]["message"] - t0) * 1000
+                            if "message" in perf["first"]
+                            else -1,
+                            (t_done - t0) * 1000,
+                        )
+                        logger.debug(
+                            "[ACP] turn_end trace=%s sid=%s prep_ms=%d source=%s first_dequeued_update_ms=%d first_text_ms=%.1f prompt_to_first_text_ms=%.1f total_ms=%d model=%s thinking=%s raw_counts=%s",
+                            trace_id,
+                            entry.acp_session_id,
+                            int((t_prep - t0) * 1000),
+                            session_source,
+                            int((t_first_chunk - t0) * 1000) if t_first_chunk else -1,
+                            (perf["first"]["message"] - t0) * 1000
+                            if "message" in perf["first"]
+                            else -1,
+                            (perf["first"]["message"] - perf["prompt_started"]) * 1000
+                            if "message" in perf["first"]
+                            else -1,
+                            int((t_done - t0) * 1000),
+                            resolved_model,
+                            resolved_thinking,
+                            perf["counts"],
+                        )
 
-                    logger.info(
-                        "ACP turn completed: trace=%s source=%s model=%s thinking=%s first_text_ms=%.1f total_ms=%.1f",
-                        trace_id,
-                        session_source,
-                        entry.model,
-                        entry.thinking_level,
-                        (perf["first"]["message"] - t0) * 1000 if "message" in perf["first"] else -1,
-                        (t_done - t0) * 1000,
-                    )
-                    logger.debug(
-                        "[ACP] turn_end trace=%s sid=%s prep_ms=%d source=%s first_dequeued_update_ms=%d first_text_ms=%.1f prompt_to_first_text_ms=%.1f total_ms=%d model=%s thinking=%s raw_counts=%s",
-                        trace_id,
-                        entry.acp_session_id,
-                        int((t_prep - t0) * 1000),
-                        session_source,
-                        int((t_first_chunk - t0) * 1000) if t_first_chunk else -1,
-                        (perf["first"]["message"] - t0) * 1000 if "message" in perf["first"] else -1,
-                        (perf["first"]["message"] - perf["prompt_started"]) * 1000
-                        if "message" in perf["first"]
-                        else -1,
-                        int((t_done - t0) * 1000),
-                        resolved_model,
-                        resolved_thinking,
-                        perf["counts"],
-                    )
-
-                    yield {
-                        "type": "final",
-                        "usage": result.get("usage") if isinstance(result, dict) else None,
-                        "stop_reason": result.get("stopReason") if isinstance(result, dict) else None,
-                    }
-                except AcpProcessExited:
-                    if not is_ephemeral:
-                        # Remove active handle only; keep persisted KV binding so next start can resume.
-                        self.pool.remove(session_key)
-                    raise
-                except AcpExecutionError as exc:
-                    details = str(exc)
-                    if pid is not None:
-                        for path in sorted(log_dir.glob(f"*-{pid}.log"), reverse=True):
-                            with path.open("rb") as log:
-                                log.seek(0, 2)
-                                log.seek(max(log_offsets.get(path, 0), log.tell() - 65536))
-                                lines = log.read().decode("utf-8", errors="replace").splitlines()
-                            errors = [
-                                line.split("agent executor error: ", 1)[1]
-                                for line in lines
-                                if "agent executor error: " in line
-                            ]
-                            if errors:
-                                details = errors[-1][:1000]
-                                break
-                    logger.error(
-                        "ACP turn failed: trace=%s sid=%s reason=%s",
-                        trace_id,
-                        entry.acp_session_id,
-                        details,
-                    )
-                    raise AcpExecutionError(f"{details}\nCLI 日志目录：{log_dir}") from exc
-                finally:
-                    if not prompt_task.done():
-                        prompt_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await prompt_task
-                    elif not prompt_task.cancelled():
-                        prompt_task.exception()
-                    self._stream_queues.pop(entry.acp_session_id, None)
-                    self._turn_diagnostics.pop(entry.acp_session_id, None)
-        finally:
-            if is_ephemeral:
-                await self._delete_acp_session(entry.acp_session_id, trace_id=trace_id)
+                        yield {
+                            "type": "final",
+                            "usage": result.get("usage") if isinstance(result, dict) else None,
+                            "stop_reason": result.get("stopReason")
+                            if isinstance(result, dict)
+                            else None,
+                        }
+                    except AcpProcessExited:
+                        if not is_ephemeral:
+                            # Remove active handle only; keep persisted KV binding so next start can resume.
+                            self.pool.remove(session_key)
+                        raise
+                    except AcpExecutionError as exc:
+                        details = str(exc)
+                        if pid is not None:
+                            for path in sorted(log_dir.glob(f"*-{pid}.log"), reverse=True):
+                                with path.open("rb") as log:
+                                    log.seek(0, 2)
+                                    log.seek(max(log_offsets.get(path, 0), log.tell() - 65536))
+                                    lines = log.read().decode("utf-8", errors="replace").splitlines()
+                                errors = [
+                                    line.split("agent executor error: ", 1)[1]
+                                    for line in lines
+                                    if "agent executor error: " in line
+                                ]
+                                if errors:
+                                    details = errors[-1][:1000]
+                                    break
+                        logger.error(
+                            "ACP turn failed: trace=%s sid=%s reason=%s",
+                            trace_id,
+                            entry.acp_session_id,
+                            details,
+                        )
+                        raise AcpExecutionError(f"{details}\nCLI 日志目录：{log_dir}") from exc
+                    finally:
+                        if not prompt_task.done():
+                            prompt_task.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await prompt_task
+                        elif not prompt_task.cancelled():
+                            prompt_task.exception()
+                        self._stream_queues.pop(entry.acp_session_id, None)
+                        self._turn_diagnostics.pop(entry.acp_session_id, None)
+            finally:
+                if is_ephemeral or uncommitted_new_entry:
+                    await self._delete_acp_session(entry.acp_session_id, trace_id=trace_id)
 
     def _translate_update(self, update: dict[str, Any]) -> dict[str, Any] | None:
         kind = str(update.get("sessionUpdate") or "").lower()

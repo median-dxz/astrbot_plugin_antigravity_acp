@@ -116,7 +116,7 @@ class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(chunks, [])
             self.assertIn("User location is not supported", str(failure.exception))
             self.assertNotIn("OLD_ERROR", str(failure.exception))
-            self.assertEqual(manager.pool.get("chat::conv").turn_count, 0)
+            self.assertIsNone(manager.pool.get("chat::conv"))
             self.assertFalse(manager._stream_queues)
             self.assertIn("ACP turn failed", self.output.getvalue())
             self.assertNotIn("ACP turn completed", self.output.getvalue())

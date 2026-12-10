@@ -968,6 +968,180 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("locked-sid", manager._pending_delete_sids)
             self.assertFalse(locked_db.exists())
 
+    async def test_concurrent_turns_on_same_session_key_do_not_close_active_session(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = AntigravitySessionManager(root)
+            manager.guard.workspace_root = root
+            manager.guard.enable_astrbot_mcp_bridge = False
+            manager.default_thinking_effort = "low"
+
+            first_prompt_entered = asyncio.Event()
+            allow_first_prompt_finish = asyncio.Event()
+            timeline: list[str] = []
+
+            h1 = [
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "a1"},
+            ]
+            manager.pool.put(
+                SessionEntry(
+                    "chat::c1",
+                    "active-sid-1",
+                    "c1",
+                    "",
+                    len(h1),
+                    prompt_builder.history_head_hash(h1),
+                    prompt_builder.history_tail_hash(h1),
+                    turn_count=1,
+                    model="gemini-3.8-flash",
+                    thinking_level="low",
+                )
+            )
+
+            async def req(method, params, **kwargs):
+                if method == "session/close":
+                    timeline.append(f"close:{params['sessionId']}")
+                    return {}
+                if method == "session/new":
+                    timeline.append("new:sid-2")
+                    return {"sessionId": "sid-2", **config("gemini-3.8-flash", "low")}
+                sid = params["sessionId"]
+                timeline.append(f"prompt_start:{sid}")
+                if sid == "active-sid-1":
+                    first_prompt_entered.set()
+                    await allow_first_prompt_finish.wait()
+                manager._on_notification(
+                    "session/update",
+                    {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": f"OK:{sid}"},
+                        },
+                    },
+                )
+                timeline.append(f"prompt_end:{sid}")
+                return {"usage": {}, "stopReason": "end_turn"}
+
+            manager._client = types.SimpleNamespace(running=True, request=req)
+
+            async def run_turn(contexts, prompt):
+                return [
+                    c
+                    async for c in manager.stream_turn(
+                        prompt=prompt,
+                        session_id="chat",
+                        conversation_id="c1",
+                        contexts=contexts,
+                        system_prompt="",
+                        func_tool=None,
+                        image_urls=None,
+                        audio_urls=None,
+                        model="gemini-3.8-flash",
+                    )
+                ]
+
+            h2 = [*h1, {"role": "user", "content": "u2"}, {"role": "assistant", "content": "a2"}]
+            t1 = asyncio.create_task(run_turn([*h2, {"role": "user", "content": "q1"}], "q1"))
+            await first_prompt_entered.wait()
+            # Overlapping request with reverted/same history must wait until t1 finishes before closing active-sid-1
+            t2 = asyncio.create_task(run_turn([*h2, {"role": "user", "content": "q2"}], "q2"))
+            await asyncio.sleep(0.02)
+            self.assertNotIn("close:active-sid-1", timeline)
+            allow_first_prompt_finish.set()
+            r1, r2 = await asyncio.gather(t1, t2)
+            self.assertEqual(r1[0]["text"], "OK:active-sid-1")
+            self.assertEqual(r2[0]["text"], "OK:sid-2")
+            self.assertLess(
+                timeline.index("prompt_end:active-sid-1"),
+                timeline.index("close:active-sid-1"),
+            )
+
+    async def test_failed_first_turn_discards_uncommitted_session_and_preserves_history(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = AntigravitySessionManager(root)
+            manager.guard.workspace_root = root
+            manager.guard.enable_astrbot_mcp_bridge = False
+            manager.default_thinking_effort = "low"
+
+            created: list[str] = []
+            closed: list[str] = []
+            prompts: list[str] = []
+            attempt = 0
+
+            async def req(method, params, **kwargs):
+                nonlocal attempt
+                if method == "session/new":
+                    sid = f"sid-init-{len(created) + 1}"
+                    created.append(sid)
+                    return {"sessionId": sid, **config("gemini-3.8-flash", "high")}
+                if method == "session/set_config_option":
+                    attempt += 1
+                    if attempt == 1:
+                        raise AcpError("session/set_config_option", {"code": -32603, "message": "boom"})
+                    return config("gemini-3.8-flash", params["value"])
+                if method == "session/close":
+                    closed.append(params["sessionId"])
+                    return {}
+                prompts.append(json.dumps(params["prompt"], ensure_ascii=False))
+                manager._on_notification(
+                    "session/update",
+                    {
+                        "sessionId": params["sessionId"],
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "RECOVERED"},
+                        },
+                    },
+                )
+                return {"usage": {}, "stopReason": "end_turn"}
+
+            manager._client = types.SimpleNamespace(running=True, request=req)
+            contexts = [
+                {"role": "user", "content": "PRIOR_HISTORY_MUST_SURVIVE"},
+                {"role": "assistant", "content": "PRIOR_REPLY"},
+                {"role": "user", "content": "CURRENT_Q"},
+            ]
+
+            with self.assertRaises(AcpError):
+                _ = [
+                    c
+                    async for c in manager.stream_turn(
+                        prompt="CURRENT_Q",
+                        session_id="chat",
+                        conversation_id="conv",
+                        contexts=contexts,
+                        system_prompt="SYS",
+                        func_tool=None,
+                        image_urls=None,
+                        audio_urls=None,
+                        model="gemini-3.8-flash",
+                    )
+                ]
+            self.assertIsNone(manager.pool.get("chat::conv"))
+            self.assertEqual(closed, ["sid-init-1"])
+
+            out = [
+                c
+                async for c in manager.stream_turn(
+                    prompt="CURRENT_Q",
+                    session_id="chat",
+                    conversation_id="conv",
+                    contexts=contexts,
+                    system_prompt="SYS",
+                    func_tool=None,
+                    image_urls=None,
+                    audio_urls=None,
+                    model="gemini-3.8-flash",
+                )
+            ]
+            self.assertEqual(out[0]["text"], "RECOVERED")
+            self.assertEqual(created, ["sid-init-1", "sid-init-2"])
+            self.assertIn("PRIOR_HISTORY_MUST_SURVIVE", prompts[0])
+            self.assertEqual(manager.pool.get("chat::conv").acp_session_id, "sid-init-2")
+
     async def test_unauthenticated_session_creation_fails_fast_without_auto_auth(self) -> None:
         """session/new returning code -32000 must fail fast without triggering authenticate."""
         manager = AntigravitySessionManager(self.data_root)
