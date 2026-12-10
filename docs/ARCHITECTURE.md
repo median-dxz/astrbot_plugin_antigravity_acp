@@ -12,7 +12,7 @@
 
 - **无侵入扩展**：无需修改 AstrBot Core 或 Desktop 源码，以标准插件形态加载与热重载。
 - **完整保留 AstrBot 能力**：人格管理（`PersonaManager`）、多轮会话持久化（`ConversationManager`）、上下文压缩、记忆与第三方 `@llm_tool` 生态均可正常工作。
-- **单进程多会话复用**：在 `Provider` 内部维护常驻 ACP 子进程与会话池，按 `session_id` / `conversation_id` 映射并复用 ACP 会话。
+- **标准持久化与跨重启恢复**：通过 AstrBot `PluginKVStoreMixin` 持久化 `session_key -> acp_session_id` 映射，配合 ACP `session/resume` 在重启或热重载后无缝恢复多轮轨迹。
 
 ---
 
@@ -23,13 +23,13 @@
 | 层级 | 归属方 | 实现机制 |
 | :--- | :--- | :--- |
 | **L1. 通道接入与会话生命周期** | AstrBot | 由 AstrBot 管道与 `ConversationManager` 管理多平台消息路由、会话 `cid` 生命周期及历史落盘。 |
-| **L2. 人格、记忆与动态上下文** | AstrBot（插件动静分离） | 静态人设（`Persona.prompt`、可选 `<identity_override>` 与预设对话）在 `session/new` 时通过 `_meta.antigravity.systemPrompt.append` 注入；每轮动态增量（当前时间、RAG 检索片段、记忆块等）经 `prompt_builder` 剥离后随当轮 `session/prompt` 传入，避免频繁重建会话。 |
-| **L3. 多轮状态与上下文压缩** | 双端协同 | 连续对话复用同一 ACP `sessionId` 以利用服务端上下文缓存；当检测到 `/reset`、切换会话、轮数超限或 AstrBot 历史发生非追加式变更时，重建 ACP 会话并同步最新上下文。 |
+| **L2. 人格、记忆与动态上下文** | AstrBot（插件动静分离） | 静态人设（`Persona.prompt`、可选 `<identity_override>`）在 `session/new` 时通过 `_meta.antigravity.systemPrompt.append` 注入（绝不塞入大段历史）；每轮动态增量（当前时间、RAG 检索片段、记忆块等）经 `prompt_builder` 剥离后随当轮 `session/prompt` 传入。 |
+| **L3. 多轮状态与双端压缩协同** | 双端协同 | 正常递增对话复用或通过 `session/resume` 恢复同一 ACP 会话，依托 AGY 原生缓存与 `AutoCompact`；仅当检测到 `/clear`、删消息、分叉或 AstrBot 主动压缩导致失同步时，清理旧会话并通过临时会话压缩 + UTF-8 安全预检重建。 |
 | **L4. 内层推理与多步工具循环** | Antigravity ACP | 单轮 `session/prompt` 内部的 `Model → Tool → Model` 多步规划与调用由 ACP 原生驱动，直到 `stopReason == "end_turn"` 返回最终结果。 |
 | **L5. 通用环境内置工具** | Antigravity ACP | 按配置开放 AGY 原生网页搜索（`search_web` / `read_url_content`）以及受工作区限制的文件与终端工具；启用原生搜索时自动过滤 AstrBot 侧重复的内置搜索/计算机工具。 |
-| **L6. AstrBot `@llm_tool` 生态** | AstrBot 定义与执行（经 MCP 桥接） | 插件在同进程启动仅监听 `127.0.0.1` 的轻量 HTTP MCP 服务（`LocalHttpMcpBridge`），在 `session/new` 时注入 `mcpServers`，由 ACP 回调执行当前会话绑定的 AstrBot 工具。 |
+| **L6. AstrBot `@llm_tool` 生态** | AstrBot 定义与执行（经 MCP 桥接） | 插件在同进程启动仅监听 `127.0.0.1` 的轻量 HTTP MCP 服务（`LocalHttpMcpBridge`），在 `session/new` 与 `session/resume` 时同步最新端口的 `mcpServers`。 |
 | **L7. 权限审批与安全沙箱** | 插件配置统一接管 | 由 `PermissionGuard` 结合 `_meta.antigravity.disabledTools` 静态裁剪与 `session/request_permission` 运行时动态审批，实施工作区边界和命令前缀白名单控制。 |
-| **L8. 多模态与流式输出** | 双端直通 | 输入侧转换文本与多模态内容块；输出侧将 `agent_thought_chunk` 与 `agent_message_chunk` 实时映射为流式 `LLMResponse`。 |
+| **L8. 多模态与流式输出** | 双端直通 | 输入侧转换文本与多模态内容块（严格执行 128 KB UTF-8 预算守卫）；输出侧将 `agent_thought_chunk` 与 `agent_message_chunk` 实时映射为流式 `LLMResponse`。 |
 
 ---
 
@@ -37,31 +37,48 @@
 
 ```text
 astrbot_plugin_antigravity_acp/
-├── main.py                      # AstrBot Star 插件入口、配置同步、/agy 管理指令
-├── provider.py                  # 自定义 Provider 适配器 (antigravity_acp) 与流式响应封装
+├── main.py                      # AstrBot Star 插件入口、KV 存储注入、/agy 管理指令
+├── provider.py                  # 自定义 Provider 适配器 (antigravity_acp) 与异常映射
 ├── _conf_schema.json            # AstrBot WebUI 可视化配置 Schema
 ├── metadata.yaml                # AstrBot 插件元数据
 └── agy_acp/
     ├── installer.py             # agy CLI 定位、独立 profile 参数与子进程环境变量构造
     ├── acp_client.py            # JSON-RPC 2.0 over stdio 客户端、流式通知与 stderr 诊断读取
-    ├── session_manager.py       # 常驻子进程管理、认证状态探测、模型/思考档位同步与轮次调度
-    ├── session_pool.py          # 活跃会话缓存与预热空闲会话池管理
-    ├── prompt_builder.py        # System Prompt 动静分离与多模态消息块构造
+    ├── session_manager.py       # 常驻进程、版本兼容校验、session/resume、临时压缩与清理
+    ├── session_pool.py          # 活跃会话缓存、AstrBot KV 持久化绑定与历史同步校验
+    ├── prompt_builder.py        # System Prompt 动静分离、UTF-8 预算预检截断与多模态块构造
     ├── permission_guard.py      # 工具裁剪策略与运行时权限审批守卫
     └── mcp_tool_bridge.py       # 进程内轻量 HTTP MCP Server（127.0.0.1）
 ```
 
 ---
 
-## 4. 端到端交互时序
+## 4. 双端压缩协作与安全注入机制
+
+### 4.1 跨进程 `session/resume` 与标准 KV 持久化
+- 插件通过 `Star` 的 `PluginKVStoreMixin` 将 `session_key -> {acp_session_id, conversation_id, baseline_system_prompt, last_history_len, last_history_head_hash, last_history_tail_hash, turn_count}` 异步持久化到 AstrBot `preferences` 表。
+- 进程重启或插件重载后，若历史校验同步且当前 `agy` 支持 `session/resume`，直接携带新启动的 `mcpServers` 地址恢复原会话，同时捕获返回的 `configOptions` 并立即重同步请求的模型与思考档位。
+- 若服务端返回 `-32002`（轨迹不存在或归属不匹配），自动清理失效持久化记录并重建。
+
+### 4.2 历史同步校验与 AGY `AutoCompact` × AstrBot `ContextManager` 协作
+- **正常递增对话**：`conversation_id` 一致、`last_history_head_hash` 未变、`len(history) >= last_history_len` 且未发生最新轮回滚时，插件不再硬卡固定轮数踢出，而是持续复用/`resume` 同一 ACP 会话，由 AGY 原生缓存与 `AutoCompact` 自动处理长上下文。
+- **失同步重建**：当 AstrBot 侧发生 `/clear`、删消息、分叉回退或触发 `LLMSummaryCompressor` 压缩导致 `head_hash` 改变或长度变短时，插件先通过 `session/close` + 清理插件独立 `profile` 下的会话文件删除旧对话，随后重建新会话。
+
+### 4.3 临时会话压缩与 UTF-8 字节预算预检
+- 为避免在 `session/new` 的 `systemPrompt.append` 注入超长历史引发上游 429，历史上下文统一放在 `session/prompt` 的用户消息块中注入；同时针对 `agy` 单条用户消息约 ~192 KB 的截断上限，插件将注入总预算收口在 **128 KB UTF-8 bytes**（预留 ~64 KB 安全余量）。
+- 当重建待注入历史超过 **32 KB UTF-8 bytes** 时，插件自动保留最近 4 条原话，对其余更早历史开启一个无工具的临时 ACP 会话（禁用所有工具与 MCP）分块生成摘要，完成后立即 `session/close` 并删盘清理；若临时压缩失败则自动降级为字节预算截断，并始终优先保障本轮用户最新提问与动态系统增量完整送达。
+
+---
+
+## 5. 端到端交互时序
 
 ```mermaid
 sequenceDiagram
     participant User as 用户 (WebChat / IM)
     participant Stage as InternalAgentSubStage<br/>(AstrBot Core)
     participant Prov as AntigravityACPProvider
+    participant KV as AstrBot KV Store<br/>(PluginKVStoreMixin)
     participant MCP as LocalHttpMcpBridge<br/>(127.0.0.1:port/mcp)
-    participant Guard as PermissionGuard
     participant ACP as agy acp<br/>(常驻子进程)
 
     User->>Stage: 发送消息
@@ -69,41 +86,37 @@ sequenceDiagram
     Stage->>Prov: text_chat_stream(prompt, session_id, contexts, system_prompt, func_tool)
 
     Prov->>MCP: 绑定当前会话活跃工具集与上下文
+    Prov->>KV: 读取持久化映射并校验历史同步
 
-    alt 首次会话 / 重置 / 上下文压缩
-        Prov->>Guard: 构建 disabledTools 与客户端能力声明
-        Prov->>ACP: session/new (cwd, mcpServers, _meta.antigravity)
-        ACP-->>Prov: 返回 acp_session_id 与初始 configOptions
-        Prov->>ACP: session/set_config_option (按需顺序设置 model 与 thinking/thought_level)
+    alt 命中活跃会话且历史同步
+        Prov->>ACP: 直接复用内存 sessionId
+    else 重启后命中持久化且支持 session/resume
+        Prov->>ACP: session/resume (sessionId, cwd, 新端口 mcpServers)
+        ACP-->>Prov: 恢复轨迹并返回 configOptions
+    else 首次会话 / 失同步重建 / resume 回退
+        opt 存在旧会话
+            Prov->>ACP: session/close + 清理插件 profile 旧轨迹文件
+        end
+        opt 历史 > 32 KB UTF-8
+            Prov->>ACP: 临时无工具 session/new -> 滚动摘要 -> session/close 并删盘
+        end
+        Prov->>ACP: session/new (静态 systemPrompt, mcpServers, disabledTools)
+        ACP-->>Prov: 返回新 acp_session_id
     end
 
-    Prov->>ACP: session/prompt (sessionId, prompt blocks)
-
-    loop AGY 原生内层多步工具循环
-        opt 1. 调用 AGY 内置工具
-            ACP->>Guard: session/request_permission (toolCall)
-            Guard-->>ACP: 校验沙箱与白名单 -> allow_once / reject_once
-        end
-        opt 2. 调用 AstrBot 插件工具 (@llm_tool)
-            ACP->>MCP: HTTP POST /mcp (tools/call)
-            MCP->>MCP: 在 AstrBot 内存态执行 FunctionTool
-            MCP-->>ACP: 返回 MCP ToolResult
-        end
-        ACP-->>Prov: session/update (agent_thought_chunk / agent_message_chunk)
-        Prov-->>Stage: yield LLMResponse(is_chunk=True)
-        Stage-->>User: 实时流式输出
-    end
-
-    ACP-->>Prov: session/prompt Result (stopReason="end_turn")
+    Prov->>ACP: session/set_config_option (同步 model 与 thinking/thought_level)
+    Prov->>ACP: session/prompt (128 KB UTF-8 安全预检后的 prompt blocks)
+    ACP-->>Prov: session/update (流式 chunk)
+    Prov->>KV: 更新并持久化最新历史指纹与绑定记录
     Prov-->>Stage: yield 最终汇总 LLMResponse(is_chunk=False)
-    Stage->>Stage: 保存对话历史至 ConversationManager
 ```
 
 ---
 
-## 5. 运行隔离与安全设计
+## 6. 版本兼容性与安全隔离设计
 
-- **Profile 隔离**：启动 `agy acp` 时自动附加 `--gemini-dir <插件数据目录>/profile --app-data-dir antigravity-cli`，将插件专用的 MCP 配置、会话状态与运行日志写入独立目录，不干扰用户日常使用 Antigravity CLI 的个人配置。
-- **凭据不托管**：OAuth 登录凭据完全由官方 CLI 管理，插件不复制、迁移、修改或上传任何 token 文件。
-- **默认最小权限**：默认关闭终端命令执行（`shell_execution_policy = "disabled"`），文件访问默认为工作区只读（`readonly_workspace`），本地 MCP 桥仅绑定回环地址 `127.0.0.1`。
-- **热重载安全**：在适配器注册前与插件 `terminate()` 阶段主动清理注册表条目，避免 AstrBot 热重载产生重复注册冲突；运行时引用通过模块级 getter 动态解析，确保旧 Provider 实例在热重载后自动指向新运行时。
+- **分级版本与能力检查**：`initialize` 握手时校验 `agentInfo.version` 与 `agentCapabilities.sessionCapabilities`：
+  - 低于硬性基线（`< 1.5.0`）或不支持 `acp` 握手：抛出 `AcpIncompatibleVersionError` 严格拦截并提示执行 `agy update`。
+  - 低于推荐版本（`< 1.5.20`）或缺少 `session/resume` / `session/close`：记录警告并在运行期自动降级为内存会话复用，不阻断正常对话。
+- **Profile 隔离与凭据边界**：使用插件专属 `--gemini-dir <插件数据目录>/profile`，不干涉用户日常 CLI 目录；OAuth 凭据全程由官方 CLI 托管。
+- **默认最小权限与安全清理**：默认关闭命令执行、文件只读限定工作区；临时任务（`is_ephemeral`）均每次独立建会并用完即关即删，清理文件时严格校验路径仅限插件 profile 目录内。

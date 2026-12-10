@@ -77,12 +77,6 @@
         "hint": "注入 <identity_override>，指示模型优先遵循 AstrBot 人格",
         "type": "bool",
         "default": true
-      },
-      "max_session_turns_before_compact": {
-        "description": "单个 Session 最大连续轮数",
-        "hint": "超过后将基于 AstrBot 压缩历史重建",
-        "type": "int",
-        "default": 50
       }
     }
   },

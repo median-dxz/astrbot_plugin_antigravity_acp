@@ -61,7 +61,6 @@ class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
             manager.guard.workspace_root = Path(directory)
             manager.guard.enable_astrbot_mcp_bridge = False
             manager.default_thinking_effort = "low"
-            manager.pool.warm_target_size = 0
             client = AcpClient(manager._on_notification, manager._on_request, lambda _: None)
             client._proc = types.SimpleNamespace(returncode=None, pid=12345)
             manager._client = client
@@ -117,7 +116,7 @@ class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(chunks, [])
             self.assertIn("User location is not supported", str(failure.exception))
             self.assertNotIn("OLD_ERROR", str(failure.exception))
-            self.assertEqual(manager.pool.get("chat::conv").turn_count, 0)
+            self.assertIsNone(manager.pool.get("chat::conv"))
             self.assertFalse(manager._stream_queues)
             self.assertIn("ACP turn failed", self.output.getvalue())
             self.assertNotIn("ACP turn completed", self.output.getvalue())

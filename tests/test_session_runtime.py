@@ -27,13 +27,16 @@ api.logger = _NoopLogger()
 sys.modules["astrbot"] = types.ModuleType("astrbot")
 sys.modules["astrbot.api"] = api
 
+from agy_acp import prompt_builder  # noqa: E402
 from agy_acp import session_manager as module  # noqa: E402
-from agy_acp.acp_client import AcpClient, AcpError  # noqa: E402
+from agy_acp.acp_client import AcpClient, AcpError, AcpProcessExited  # noqa: E402
+from agy_acp.permission_guard import PermissionGuard  # noqa: E402
 from agy_acp.session_manager import (  # noqa: E402
     AcpAuthenticationRequiredError,
+    AcpIncompatibleVersionError,
     AntigravitySessionManager,
 )
-from agy_acp.session_pool import SessionEntry, SessionPool  # noqa: E402
+from agy_acp.session_pool import SessionEntry, SessionPool, _MemoryKVStore, check_history_sync  # noqa: E402
 
 
 def config(model: str = "gemini-3.8-flash", thinking: str = "low") -> dict:
@@ -83,7 +86,9 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 manager = AntigravitySessionManager(self.data_root)
                 manager.configure({"model_settings": {"default_thinking_effort": "medium"}})
                 manager.ensure_started = AsyncMock(return_value=object())
-                manager.pool.acquire_session = AsyncMock(return_value=(entry(), "created"))
+                manager._acquire_persistent_session = AsyncMock(
+                    return_value=(entry(), "created", "")
+                )
                 manager._apply_model_and_thinking = AsyncMock(side_effect=RuntimeError("captured"))
                 with self.assertRaisesRegex(RuntimeError, "captured"):
                     _ = [
@@ -410,135 +415,732 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AcpError):
             await manager._apply_model_and_thinking(client, entry(), "gemini-3.8-flash", "low")
 
-    async def test_new_session_reads_actual_config_and_warmup_does_not_switch_models(self) -> None:
+    async def test_new_session_records_initial_config_and_excludes_history_from_system_prompt(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as directory:
             manager = AntigravitySessionManager(Path(directory))
             manager.guard.workspace_root = Path(directory)
             manager.guard.enable_astrbot_mcp_bridge = False
             manager.default_thinking_effort = "low"
             client = types.SimpleNamespace(
-                running=True, request=AsyncMock(return_value={"sessionId": "sid-1", **config()})
+                running=True, request=AsyncMock(return_value={"sessionId": "sid-1", **config(thinking="high")})
             )
             manager._client = client
-            session = await manager._create_acp_session_wrapper(
-                "__prewarmed_idle_test", None, "", []
+            history = [{"role": "user", "content": "SECRET_HISTORY_SHOULD_NOT_IN_SYSPROMPT"}]
+            session = await manager._create_acp_session(
+                "chat::conv", "conv", "PERSONA_MARK", history
             )
-            self.assertEqual((session.model, session.thinking_level), ("gemini-3.8-flash", "low"))
+            self.assertEqual((session.model, session.thinking_level), ("gemini-3.8-flash", "high"))
             self.assertEqual([c.args[0] for c in client.request.call_args_list], ["session/new"])
+            sent_payload = client.request.await_args.args[1]
+            sys_append = sent_payload["_meta"]["antigravity"]["systemPrompt"]["append"]
+            self.assertIn("PERSONA_MARK", sys_append)
+            self.assertNotIn("SECRET_HISTORY_SHOULD_NOT_IN_SYSPROMPT", sys_append)
 
-    async def test_cli_initial_config_is_recorded_without_claiming_requested_thinking(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            manager = AntigravitySessionManager(Path(directory))
-            manager.guard.workspace_root = Path(directory)
-            manager.guard.enable_astrbot_mcp_bridge = False
-            manager.default_thinking_effort = "low"
-            manager._client = types.SimpleNamespace(
-                running=True,
-                request=AsyncMock(return_value={"sessionId": "sid-1", **config(thinking="high")}),
-            )
-            session = await manager._create_acp_session_wrapper(
-                "__prewarmed_idle_test", None, "", []
-            )
-            self.assertEqual(session.thinking_level, "high")
-
-    async def test_warm_mcp_keys_are_unique_after_refill(self) -> None:
-        pool = SessionPool(warm_target_size=2)
-        keys = []
-
-        async def create(**params):
-            keys.append(params["session_key"])
-            session = entry(thinking="low")
-            session.acp_session_id = f"sid-{len(keys)}"
-            session.mcp_session_key = params["session_key"]
-            return session
-
-        await pool.refill_pool(create)
-        await pool.acquire_session("chat", "conv", "", [], is_ephemeral=False, create_fn=create)
-        await pool.refill_pool(create)
-        await pool.stop_refill()
-        self.assertEqual(len(keys), len(set(keys)))
-
-    async def test_history_and_persona_are_injected_once_for_both_created_and_warm_sessions(
+    async def test_kv_persistence_and_cross_restart_resume_rebinds_mcp_and_resyncs_model(
         self,
     ) -> None:
-        for warm in (False, True):
-            with self.subTest(warm=warm), tempfile.TemporaryDirectory() as directory:
-                manager = AntigravitySessionManager(Path(directory))
-                manager.guard.workspace_root = Path(directory)
-                manager.default_thinking_effort = "low"
-                manager.pool.warm_target_size = 0
-                sent = []
+        with tempfile.TemporaryDirectory() as directory:
+            kv = _MemoryKVStore()
+            # --- Process 1: create session and run Turn 1 ---
+            m1 = AntigravitySessionManager(Path(directory))
+            m1.configure({}, kv_store=kv)
+            m1.guard.workspace_root = Path(directory)
+            m1.default_thinking_effort = "low"
 
-                async def request(method, params, **kwargs):
-                    sent.append((method, params))
-                    if method == "session/new":
-                        return {"sessionId": "sid-1", **config()}
-                    self.assertEqual(method, "session/prompt")
-                    manager._on_notification(
-                        "session/update",
-                        {
-                            "sessionId": "sid-1",
-                            "update": {
-                                "sessionUpdate": "agent_message_chunk",
-                                "content": {"type": "text", "text": "PONG"},
-                            },
+            async def req1(method, params, **kwargs):
+                if method == "session/new":
+                    return {"sessionId": "sid-persist-1", **config("gemini-3.8-flash", "low")}
+                m1._on_notification(
+                    "session/update",
+                    {
+                        "sessionId": "sid-persist-1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "REPLY_1"},
                         },
-                    )
-                    return {"usage": {}, "stopReason": "end_turn"}
+                    },
+                )
+                return {"usage": {}, "stopReason": "end_turn"}
 
-                manager._client = types.SimpleNamespace(running=True, request=request)
-                if warm:
-                    session = entry(thinking="low")
-                    session.mcp_session_key = "__prewarmed_idle_test"
-                    manager.pool._warm_pool.append(session)
-                history = [
-                    {"role": "user" if i % 2 == 0 else "assistant", "content": f"HISTORY_MARK_{i}"}
-                    for i in range(6)
-                ]
-                output = [
-                    chunk
-                    async for chunk in manager.stream_turn(
-                        prompt="new message",
+            m1._client = types.SimpleNamespace(running=True, request=req1)
+            await m1.mcp_bridge.start()
+            try:
+                out1 = [
+                    c
+                    async for c in m1.stream_turn(
+                        prompt="hello",
                         session_id="chat",
-                        conversation_id="conv",
-                        contexts=history,
-                        system_prompt="PERSONA_MARK",
+                        conversation_id="conv-1",
+                        contexts=[
+                            {"role": "system", "content": "PERSONA_1"},
+                            {"role": "user", "content": "hello"},
+                        ],
+                        system_prompt=None,
                         func_tool=None,
                         image_urls=None,
                         audio_urls=None,
                         model="gemini-3.8-flash",
                     )
                 ]
-                self.assertEqual(output[0]["text"], "PONG")
-                payload = json.dumps(sent)
-                for marker in ["PERSONA_MARK", *[f"HISTORY_MARK_{i}" for i in range(6)]]:
-                    self.assertEqual(payload.count(marker), 1, marker)
-                if warm:
-                    manager.mcp_bridge.bind_turn("another-chat", None)
-                    routed = manager.mcp_bridge._resolve_ctx(
-                        types.SimpleNamespace(query={"sid": "__prewarmed_idle_test"}), {}
+                self.assertEqual(out1[0]["text"], "REPLY_1")
+            finally:
+                await m1.mcp_bridge.close()
+
+            # --- Process 2: new manager instance with same KV store, new MCP port ---
+            m2 = AntigravitySessionManager(Path(directory))
+            m2.configure({}, kv_store=kv)
+            m2.guard.workspace_root = Path(directory)
+            m2.default_thinking_effort = "low"
+            sent2 = []
+
+            async def req2(method, params, **kwargs):
+                sent2.append((method, params))
+                if method == "session/resume":
+                    # Simulate agy resetting configOptions to default model on resume
+                    return {"sessionId": "sid-persist-1", **config("gemini-4-neon", "high")}
+                if method == "session/set_config_option":
+                    if params["configId"] == "model":
+                        return config("gemini-3.8-flash", "high")
+                    return config("gemini-3.8-flash", params["value"])
+                m2._on_notification(
+                    "session/update",
+                    {
+                        "sessionId": "sid-persist-1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "REPLY_2"},
+                        },
+                    },
+                )
+                return {"usage": {}, "stopReason": "end_turn"}
+
+            m2._client = types.SimpleNamespace(running=True, request=req2)
+            await m2.mcp_bridge.start()
+            try:
+                out2 = [
+                    c
+                    async for c in m2.stream_turn(
+                        prompt="follow up",
+                        session_id="chat",
+                        conversation_id="conv-1",
+                        contexts=[
+                            {"role": "system", "content": "PERSONA_1\nNEW_MEMORY"},
+                            {"role": "user", "content": "hello"},
+                            {"role": "assistant", "content": "REPLY_1"},
+                            {"role": "user", "content": "follow up"},
+                        ],
+                        system_prompt=None,
+                        func_tool=None,
+                        image_urls=None,
+                        audio_urls=None,
+                        model="gemini-3.8-flash",
                     )
-                    self.assertEqual(routed.session_key, "chat::conv")
+                ]
+                self.assertEqual(out2[0]["text"], "REPLY_2")
+                methods = [m for m, _ in sent2]
+                self.assertEqual(
+                    methods,
+                    [
+                        "session/resume",
+                        "session/set_config_option",
+                        "session/set_config_option",
+                        "session/prompt",
+                    ],
+                )
+                resume_params = sent2[0][1]
+                self.assertEqual(resume_params["sessionId"], "sid-persist-1")
+                self.assertIn(f":{m2.mcp_bridge.port}/mcp", resume_params["mcpServers"][0]["url"])
+                prompt_text = json.dumps(sent2[-1][1], ensure_ascii=False)
+                self.assertIn("NEW_MEMORY", prompt_text)
+                self.assertNotIn("PERSONA_1", prompt_text)
+            finally:
+                await m2.mcp_bridge.close()
 
-    async def test_warm_session_thinking_is_updated_after_acquisition(self) -> None:
-        pool = SessionPool(warm_target_size=0)
-        warm = entry(thinking="high")
-        pool._warm_pool.append(warm)
-        create = AsyncMock(return_value=entry(thinking="low"))
-        acquired, source = await pool.acquire_session(
-            "chat", "conv", "", [], is_ephemeral=False, create_fn=create
+    async def test_resume_minus_32002_falls_back_to_new_session(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            kv = _MemoryKVStore()
+            pool = SessionPool(kv)
+            prev_history = [
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "a1"},
+            ]
+            await pool.save_entry(
+                SessionEntry(
+                    "chat::conv",
+                    "missing-sid",
+                    "conv",
+                    "SYS",
+                    len(prev_history),
+                    prompt_builder.history_head_hash(prev_history),
+                    prompt_builder.history_tail_hash(prev_history),
+                    turn_count=1,
+                )
+            )
+            manager = AntigravitySessionManager(Path(directory))
+            manager.configure({}, kv_store=kv)
+            manager.guard.workspace_root = Path(directory)
+            manager.guard.enable_astrbot_mcp_bridge = False
+            manager.default_thinking_effort = "low"
+            calls = []
+
+            async def req(method, params, **kwargs):
+                calls.append(method)
+                if method == "session/resume":
+                    raise AcpError("session/resume", {"code": -32002, "message": "not found"})
+                if method == "session/new":
+                    return {"sessionId": "fresh-sid", **config("gemini-3.8-flash", "low")}
+                manager._on_notification(
+                    "session/update",
+                    {
+                        "sessionId": "fresh-sid",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "FRESH_OK"},
+                        },
+                    },
+                )
+                return {"usage": {}, "stopReason": "end_turn"}
+
+            manager._client = types.SimpleNamespace(running=True, request=req)
+            out = [
+                c
+                async for c in manager.stream_turn(
+                    prompt="hi",
+                    session_id="chat",
+                    conversation_id="conv",
+                    contexts=[
+                        *prev_history,
+                        {"role": "user", "content": "u2"},
+                        {"role": "assistant", "content": "a2"},
+                        {"role": "user", "content": "hi"},
+                    ],
+                    system_prompt="SYS",
+                    func_tool=None,
+                    image_urls=None,
+                    audio_urls=None,
+                    model="gemini-3.8-flash",
+                )
+            ]
+            self.assertEqual(out[0]["text"], "FRESH_OK")
+            self.assertEqual(calls, ["session/resume", "session/new", "session/prompt"])
+            self.assertEqual(manager.pool.get("chat::conv").acp_session_id, "fresh-sid")
+
+    def test_history_sync_detection_covers_clear_shorten_head_change_and_revert(self) -> None:
+        h = [
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+            {"role": "assistant", "content": "a2"},
+        ]
+        e = SessionEntry(
+            session_key="k",
+            acp_session_id="sid",
+            conversation_id="c1",
+            baseline_system_prompt="",
+            last_history_len=4,
+            last_history_head_hash=prompt_builder.history_head_hash(h),
+            last_history_tail_hash=prompt_builder.history_tail_hash(h),
+            turn_count=2,
         )
-        self.assertEqual(source, "prewarmed")
-        self.assertIs(acquired, warm)
-        create.assert_not_awaited()
+        # Normal append
+        h_next = [*h, {"role": "user", "content": "u3"}, {"role": "assistant", "content": "a3"}]
+        self.assertEqual(check_history_sync(e, "c1", h_next), (True, "ok"))
+        # Conversation changed
+        self.assertEqual(check_history_sync(e, "c2", h_next)[0], False)
+        # /clear
+        self.assertEqual(check_history_sync(e, "c1", []), (False, "history_cleared"))
+        # Shortened
+        self.assertEqual(check_history_sync(e, "c1", h[:2]), (False, "history_shortened"))
+        # Head changed (e.g. AstrBot summary compression replaced earlier rounds)
+        h_comp = [
+            {"role": "user", "content": "Our previous history conversation summary: ..."},
+            {"role": "assistant", "content": "Acknowledged."},
+            {"role": "user", "content": "u2"},
+            {"role": "assistant", "content": "a2"},
+        ]
+        self.assertEqual(check_history_sync(e, "c1", h_comp), (False, "history_head_changed"))
+        # Reverted / repeated at exact same length and tail
+        self.assertEqual(check_history_sync(e, "c1", h), (False, "history_reverted"))
 
-        client = types.SimpleNamespace(request=AsyncMock(return_value=config(thinking="low")))
-        manager = AntigravitySessionManager(self.data_root)
-        await manager._apply_model_and_thinking(client, acquired, "gemini-3.8-flash", "low")
-        client.request.assert_awaited_once()
-        self.assertEqual(client.request.await_args.args[1]["configId"], "thinking_level")
-        self.assertEqual(client.request.await_args.args[1]["value"], "low")
-        self.assertEqual(acquired.thinking_level, "low")
+    async def test_desync_closes_and_deletes_old_profile_files_with_traversal_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = AntigravitySessionManager(root)
+            manager.guard.workspace_root = root
+            manager.guard.enable_astrbot_mcp_bridge = False
+            manager.default_thinking_effort = "low"
+
+            conv_dir = manager.app_data_root / "conversations"
+            brain_dir = manager.app_data_root / "brain"
+            conv_dir.mkdir(parents=True)
+            (brain_dir / "old-sid-1").mkdir(parents=True)
+            (brain_dir / "old-sid-1" / "step.txt").write_text("x", encoding="utf-8")
+            for ext in (".db", ".db-wal", ".db-shm"):
+                (conv_dir / f"old-sid-1{ext}").write_text("x", encoding="utf-8")
+
+            outside = root / "must_not_delete.txt"
+            outside.write_text("keep", encoding="utf-8")
+
+            closed_sids = []
+
+            async def req(method, params, **kwargs):
+                if method == "session/close":
+                    closed_sids.append(params["sessionId"])
+                    return {}
+                if method == "session/new":
+                    return {"sessionId": "new-sid-2", **config("gemini-3.8-flash", "low")}
+                manager._on_notification(
+                    "session/update",
+                    {
+                        "sessionId": "new-sid-2",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "REBUILT"},
+                        },
+                    },
+                )
+                return {"usage": {}, "stopReason": "end_turn"}
+
+            manager._client = types.SimpleNamespace(running=True, request=req)
+            # Unsafe path traversal ID must be rejected
+            await manager._delete_acp_session("../../must_not_delete.txt")
+            self.assertTrue(outside.exists())
+
+            manager.pool.put(
+                SessionEntry("chat::c1", "old-sid-1", "c1", "", 4, "h", "t", turn_count=2)
+            )
+            out = [
+                c
+                async for c in manager.stream_turn(
+                    prompt="after clear",
+                    session_id="chat",
+                    conversation_id="c1",
+                    contexts=[{"role": "user", "content": "after clear"}],
+                    system_prompt="",
+                    func_tool=None,
+                    image_urls=None,
+                    audio_urls=None,
+                    model="gemini-3.8-flash",
+                )
+            ]
+            self.assertEqual(out[0]["text"], "REBUILT")
+            self.assertEqual(closed_sids, ["old-sid-1"])
+            self.assertFalse((conv_dir / "old-sid-1.db").exists())
+            self.assertFalse((brain_dir / "old-sid-1").exists())
+
+    async def test_oversized_history_triggers_temp_compression_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = AntigravitySessionManager(root)
+            manager.guard.workspace_root = root
+            manager.guard.enable_astrbot_mcp_bridge = False
+            manager.default_thinking_effort = "low"
+
+            conv_dir = manager.app_data_root / "conversations"
+            conv_dir.mkdir(parents=True)
+            new_calls = []
+            closed_sids = []
+            prompts_by_sid: dict[str, list] = {}
+
+            async def req(method, params, **kwargs):
+                if method == "session/new":
+                    sid = f"sid-{len(new_calls) + 1}"
+                    new_calls.append((sid, params))
+                    (conv_dir / f"{sid}.db").write_text("dummy", encoding="utf-8")
+                    return {"sessionId": sid, **config("gemini-3.8-flash", "low")}
+                if method == "session/close":
+                    closed_sids.append(params["sessionId"])
+                    return {}
+                sid = params["sessionId"]
+                prompts_by_sid.setdefault(sid, []).append(params["prompt"])
+                reply = "COMPRESSED_SUMMARY_TEXT" if sid == "sid-1" else "FINAL_ANSWER"
+                manager._on_notification(
+                    "session/update",
+                    {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": reply},
+                        },
+                    },
+                )
+                return {"usage": {}, "stopReason": "end_turn"}
+
+            manager._client = types.SimpleNamespace(running=True, request=req)
+            big_history = [
+                {"role": "user" if i % 2 == 0 else "assistant", "content": f"MSG_{i}_" + ("中" * 1500)}
+                for i in range(12)
+            ]
+            contexts = [*big_history, {"role": "user", "content": "LATEST_QUESTION"}]
+
+            out = [
+                c
+                async for c in manager.stream_turn(
+                    prompt="LATEST_QUESTION",
+                    session_id="chat",
+                    conversation_id="conv",
+                    contexts=contexts,
+                    system_prompt="PERSONA",
+                    func_tool=None,
+                    image_urls=None,
+                    audio_urls=None,
+                    model="gemini-3.8-flash",
+                )
+            ]
+            self.assertEqual(out[0]["text"], "FINAL_ANSWER")
+            self.assertEqual(len(new_calls), 2)
+            temp_sid, temp_params = new_calls[0]
+            self.assertEqual(temp_sid, "sid-1")
+            self.assertEqual(temp_params["mcpServers"], [])
+            self.assertEqual(
+                temp_params["_meta"]["antigravity"]["disabledTools"],
+                PermissionGuard.all_disabled_tools(),
+            )
+            self.assertIn("sid-1", closed_sids)
+            self.assertFalse((conv_dir / "sid-1.db").exists())
+            main_prompt_json = json.dumps(prompts_by_sid["sid-2"], ensure_ascii=False)
+            self.assertIn("COMPRESSED_SUMMARY_TEXT", main_prompt_json)
+            self.assertIn("LATEST_QUESTION", main_prompt_json)
+            self.assertIn("MSG_11_", main_prompt_json)
+
+    def test_prompt_blocks_enforce_utf8_byte_budget_and_protect_current_user(self) -> None:
+        huge_history = [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": f"HIST_{i}_" + ("汉" * 2000)}
+            for i in range(60)
+        ]
+        hist_text = prompt_builder.format_history_for_user_message(
+            huge_history,
+            summary="SUMMARY_KEEP",
+            max_bytes=prompt_builder.MAX_USER_MESSAGE_BYTES - 1024,
+        )
+        blocks = prompt_builder.build_prompt_blocks(
+            {"role": "user", "content": "CRITICAL_USER_QUESTION_VERCEL"},
+            "DYNAMIC_MEM",
+            history_context=hist_text,
+        )
+        total_bytes = sum(
+            prompt_builder.utf8_len(b["text"]) for b in blocks if b.get("type") == "text"
+        )
+        self.assertLessEqual(total_bytes, prompt_builder.MAX_USER_MESSAGE_BYTES)
+        joined = "\n".join(b["text"] for b in blocks if b.get("type") == "text")
+        self.assertIn("CRITICAL_USER_QUESTION_VERCEL", joined)
+        self.assertIn("SUMMARY_KEEP", joined)
+        self.assertIn("DYNAMIC_MEM", joined)
+        self.assertTrue(joined.endswith("CRITICAL_USER_QUESTION_VERCEL"))
+
+    async def test_ephemeral_turns_are_isolated_and_cleaned_up(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            manager = AntigravitySessionManager(Path(directory))
+            manager.guard.workspace_root = Path(directory)
+            manager.guard.enable_astrbot_mcp_bridge = False
+            manager.default_thinking_effort = "low"
+            created_sids = []
+            closed_sids = []
+
+            async def req(method, params, **kwargs):
+                if method == "session/new":
+                    sid = f"eph-{len(created_sids) + 1}"
+                    created_sids.append(sid)
+                    return {"sessionId": sid, **config("gemini-3.8-flash", "low")}
+                if method == "session/close":
+                    closed_sids.append(params["sessionId"])
+                    return {}
+                sid = params["sessionId"]
+                manager._on_notification(
+                    "session/update",
+                    {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": f"OK:{sid}"},
+                        },
+                    },
+                )
+                return {"usage": {}, "stopReason": "end_turn"}
+
+            manager._client = types.SimpleNamespace(running=True, request=req)
+            for idx in range(2):
+                out = [
+                    c
+                    async for c in manager.stream_turn(
+                        prompt=f"p{idx}",
+                        session_id=None,
+                        conversation_id=None,
+                        contexts=[],
+                        system_prompt="",
+                        func_tool=None,
+                        image_urls=None,
+                        audio_urls=None,
+                        model="gemini-3.8-flash",
+                    )
+                ]
+                self.assertEqual(out[0]["text"], f"OK:eph-{idx + 1}")
+            self.assertEqual(created_sids, ["eph-1", "eph-2"])
+            self.assertEqual(closed_sids, ["eph-1", "eph-2"])
+            self.assertEqual(len(manager.pool), 0)
+
+    async def test_agy_compatibility_strict_block_and_degraded_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            manager = AntigravitySessionManager(Path(directory))
+            manager.guard.workspace_root = Path(directory)
+            manager.mcp_bridge.start = AsyncMock()
+
+            # 1. Version < 1.5.0 -> strict reject
+            old_client = types.SimpleNamespace(
+                start=AsyncMock(),
+                close=AsyncMock(),
+                running=True,
+                stderr_tail=[],
+                request=AsyncMock(
+                    return_value={
+                        "protocolVersion": 1,
+                        "agentInfo": {"version": "1.4.9"},
+                        "agentCapabilities": {"sessionCapabilities": {}},
+                    }
+                ),
+            )
+            with (
+                patch.object(module, "AcpClient", return_value=old_client),
+                patch.object(module.installer, "resolve_command", return_value=Path("agy")),
+            ):
+                with self.assertRaisesRegex(AcpIncompatibleVersionError, "agy update"):
+                    await manager.ensure_started()
+            self.assertFalse(manager.compatibility.compatible)
+
+            # 2. Unsupported `acp` subcommand exit -> strict reject
+            no_acp_client = types.SimpleNamespace(
+                start=AsyncMock(),
+                close=AsyncMock(),
+                running=True,
+                stderr_tail=["Error: unknown command \"acp\" for \"agy\""],
+                request=AsyncMock(side_effect=AcpProcessExited("exit 1")),
+            )
+            with (
+                patch.object(module, "AcpClient", return_value=no_acp_client),
+                patch.object(module.installer, "resolve_command", return_value=Path("agy")),
+            ):
+                with self.assertRaisesRegex(AcpIncompatibleVersionError, "不支持 `acp`"):
+                    await manager.ensure_started()
+
+            # 3. Missing resume/close -> degraded compatible (runs without calling resume/close)
+            degraded_client = types.SimpleNamespace(
+                start=AsyncMock(),
+                close=AsyncMock(),
+                running=True,
+                stderr_tail=[],
+                request=AsyncMock(
+                    return_value={
+                        "protocolVersion": 1,
+                        "agentInfo": {"version": "1.5.10"},
+                        "agentCapabilities": {"sessionCapabilities": {"load": {}}},
+                    }
+                ),
+            )
+            with (
+                patch.object(module, "AcpClient", return_value=degraded_client),
+                patch.object(module.installer, "resolve_command", return_value=Path("agy")),
+            ):
+                res_client = await manager.ensure_started()
+                self.assertIs(res_client, degraded_client)
+            self.assertTrue(manager.compatibility.compatible)
+            self.assertTrue(manager.compatibility.degraded)
+            self.assertFalse(manager.compatibility.supports_resume)
+            self.assertFalse(manager.compatibility.supports_close)
+
+    async def test_pending_deletes_flush_on_shutdown_when_locked_during_run(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = AntigravitySessionManager(root)
+            manager.guard.workspace_root = root
+            conv_dir = manager.app_data_root / "conversations"
+            conv_dir.mkdir(parents=True)
+            locked_db = conv_dir / "locked-sid.db"
+            locked_db.write_text("locked", encoding="utf-8")
+
+            with patch.object(Path, "unlink", side_effect=PermissionError("locked")):
+                await manager._delete_acp_session("locked-sid")
+            self.assertIn("locked-sid", manager._pending_delete_sids)
+            self.assertTrue(locked_db.exists())
+
+            await manager.shutdown()
+            self.assertNotIn("locked-sid", manager._pending_delete_sids)
+            self.assertFalse(locked_db.exists())
+
+    async def test_concurrent_turns_on_same_session_key_do_not_close_active_session(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = AntigravitySessionManager(root)
+            manager.guard.workspace_root = root
+            manager.guard.enable_astrbot_mcp_bridge = False
+            manager.default_thinking_effort = "low"
+
+            first_prompt_entered = asyncio.Event()
+            allow_first_prompt_finish = asyncio.Event()
+            timeline: list[str] = []
+
+            h1 = [
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "a1"},
+            ]
+            manager.pool.put(
+                SessionEntry(
+                    "chat::c1",
+                    "active-sid-1",
+                    "c1",
+                    "",
+                    len(h1),
+                    prompt_builder.history_head_hash(h1),
+                    prompt_builder.history_tail_hash(h1),
+                    turn_count=1,
+                    model="gemini-3.8-flash",
+                    thinking_level="low",
+                )
+            )
+
+            async def req(method, params, **kwargs):
+                if method == "session/close":
+                    timeline.append(f"close:{params['sessionId']}")
+                    return {}
+                if method == "session/new":
+                    timeline.append("new:sid-2")
+                    return {"sessionId": "sid-2", **config("gemini-3.8-flash", "low")}
+                sid = params["sessionId"]
+                timeline.append(f"prompt_start:{sid}")
+                if sid == "active-sid-1":
+                    first_prompt_entered.set()
+                    await allow_first_prompt_finish.wait()
+                manager._on_notification(
+                    "session/update",
+                    {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": f"OK:{sid}"},
+                        },
+                    },
+                )
+                timeline.append(f"prompt_end:{sid}")
+                return {"usage": {}, "stopReason": "end_turn"}
+
+            manager._client = types.SimpleNamespace(running=True, request=req)
+
+            async def run_turn(contexts, prompt):
+                return [
+                    c
+                    async for c in manager.stream_turn(
+                        prompt=prompt,
+                        session_id="chat",
+                        conversation_id="c1",
+                        contexts=contexts,
+                        system_prompt="",
+                        func_tool=None,
+                        image_urls=None,
+                        audio_urls=None,
+                        model="gemini-3.8-flash",
+                    )
+                ]
+
+            h2 = [*h1, {"role": "user", "content": "u2"}, {"role": "assistant", "content": "a2"}]
+            t1 = asyncio.create_task(run_turn([*h2, {"role": "user", "content": "q1"}], "q1"))
+            await first_prompt_entered.wait()
+            # Overlapping request with reverted/same history must wait until t1 finishes before closing active-sid-1
+            t2 = asyncio.create_task(run_turn([*h2, {"role": "user", "content": "q2"}], "q2"))
+            await asyncio.sleep(0.02)
+            self.assertNotIn("close:active-sid-1", timeline)
+            allow_first_prompt_finish.set()
+            r1, r2 = await asyncio.gather(t1, t2)
+            self.assertEqual(r1[0]["text"], "OK:active-sid-1")
+            self.assertEqual(r2[0]["text"], "OK:sid-2")
+            self.assertLess(
+                timeline.index("prompt_end:active-sid-1"),
+                timeline.index("close:active-sid-1"),
+            )
+
+    async def test_failed_first_turn_discards_uncommitted_session_and_preserves_history(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = AntigravitySessionManager(root)
+            manager.guard.workspace_root = root
+            manager.guard.enable_astrbot_mcp_bridge = False
+            manager.default_thinking_effort = "low"
+
+            created: list[str] = []
+            closed: list[str] = []
+            prompts: list[str] = []
+            attempt = 0
+
+            async def req(method, params, **kwargs):
+                nonlocal attempt
+                if method == "session/new":
+                    sid = f"sid-init-{len(created) + 1}"
+                    created.append(sid)
+                    return {"sessionId": sid, **config("gemini-3.8-flash", "high")}
+                if method == "session/set_config_option":
+                    attempt += 1
+                    if attempt == 1:
+                        raise AcpError("session/set_config_option", {"code": -32603, "message": "boom"})
+                    return config("gemini-3.8-flash", params["value"])
+                if method == "session/close":
+                    closed.append(params["sessionId"])
+                    return {}
+                prompts.append(json.dumps(params["prompt"], ensure_ascii=False))
+                manager._on_notification(
+                    "session/update",
+                    {
+                        "sessionId": params["sessionId"],
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "RECOVERED"},
+                        },
+                    },
+                )
+                return {"usage": {}, "stopReason": "end_turn"}
+
+            manager._client = types.SimpleNamespace(running=True, request=req)
+            contexts = [
+                {"role": "user", "content": "PRIOR_HISTORY_MUST_SURVIVE"},
+                {"role": "assistant", "content": "PRIOR_REPLY"},
+                {"role": "user", "content": "CURRENT_Q"},
+            ]
+
+            with self.assertRaises(AcpError):
+                _ = [
+                    c
+                    async for c in manager.stream_turn(
+                        prompt="CURRENT_Q",
+                        session_id="chat",
+                        conversation_id="conv",
+                        contexts=contexts,
+                        system_prompt="SYS",
+                        func_tool=None,
+                        image_urls=None,
+                        audio_urls=None,
+                        model="gemini-3.8-flash",
+                    )
+                ]
+            self.assertIsNone(manager.pool.get("chat::conv"))
+            self.assertEqual(closed, ["sid-init-1"])
+
+            out = [
+                c
+                async for c in manager.stream_turn(
+                    prompt="CURRENT_Q",
+                    session_id="chat",
+                    conversation_id="conv",
+                    contexts=contexts,
+                    system_prompt="SYS",
+                    func_tool=None,
+                    image_urls=None,
+                    audio_urls=None,
+                    model="gemini-3.8-flash",
+                )
+            ]
+            self.assertEqual(out[0]["text"], "RECOVERED")
+            self.assertEqual(created, ["sid-init-1", "sid-init-2"])
+            self.assertIn("PRIOR_HISTORY_MUST_SURVIVE", prompts[0])
+            self.assertEqual(manager.pool.get("chat::conv").acp_session_id, "sid-init-2")
 
     async def test_unauthenticated_session_creation_fails_fast_without_auto_auth(self) -> None:
         """session/new returning code -32000 must fail fast without triggering authenticate."""
@@ -562,7 +1164,6 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
         manager = AntigravitySessionManager(self.data_root)
         manager.guard.workspace_root = self.data_root
         manager.default_thinking_effort = "low"
-        manager.pool.warm_target_size = 0
 
         async def request(method, params, **kwargs):
             if method == "session/new":
