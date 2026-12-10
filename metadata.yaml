@@ -1,7 +1,7 @@
 name: astrbot_plugin_antigravity_acp
 display_name: Antigravity ACP Adapter
-desc: 通过 Google 官方 Antigravity CLI 的 ACP 协议提供 Gemini 模型，支持个人订阅。插件功能集刻意保持精简，资源占用低，支持 AstrBot 标准 KV 持久化与 ACP session/resume 跨重启恢复、双端历史同步校验与安全上下文压缩、AGY 原生工具调用与 MCP 桥接，最大限度保留完整的原生 AstrBot 生态。
-short_desc: 直连官方 Antigravity CLI (ACP) 个人订阅模型，轻量实现标准持久化恢复、双端压缩协同、AGY 原生能力复用与最小权限沙箱。
+desc: 通过 Google 官方 Antigravity CLI 的 ACP 协议提供 Gemini 模型，支持个人订阅。插件刻意保持了功能集的必要与精简，资源占用低。支持对话跨重启恢复、对话历史校验与上下文压缩、AGY 原生工具调用与 MCP 桥接，最大限度地保留完整 AstrBot 生态的同时，实现了 AstrBot 与 Antigravity 的双 Harness 协同。
+short_desc: 直连官方 Antigravity CLI (ACP) 个人订阅模型，轻量实现对话复用、AGY 原生能力调用等双端协同机制。
 version: "0.2.0"
 author: median-dxz
 repo: https://github.com/median-dxz/astrbot_plugin_antigravity_acp

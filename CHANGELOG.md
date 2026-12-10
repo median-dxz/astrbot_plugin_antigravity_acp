@@ -4,22 +4,38 @@
 
 ## [0.2.0] - 2026-12-10
 
-### 架构升级与重大修复
-- **标准 KV 持久化与 ACP `session/resume` 跨重启恢复**：接入 AstrBot `PluginKVStoreMixin`（`put_kv_data` / `get_kv_data` / `delete_kv_data`）持久化 `session_key -> acp_session_id` 及历史同步指纹；进程重启或插件重载后直接调用 `session/resume` 续接原会话、热更新本地 HTTP MCP 桥端口，并自动重新同步模型与思考深度；遇 `-32002` 等失效状态自动清理并回退新建。
-- **彻底移除预热会话池，修复超长历史吞掉用户当前提问的致命 Bug**：移除 `warm_pool` 预热机制，消除预热命中时把超长历史（>192 KB）塞入 `blocks[0]` 导致 `agy` 服务端截断吞掉 `current_user`、引发答非所问的隐患；同时在 `build_prompt_blocks()` 中增加 **128 KB UTF-8 字节预算预检与安全截断**，优先保障最新提问与系统增量完整送达。
-- **完善历史同步校验与双端压缩协同**：补齐 `last_history_head_hash`、`last_history_tail_hash` 与长度校验，精准识别 `/clear`、删消息、分叉回退与 AstrBot 上下文压缩，并为每个 `session_key` 增加并发互斥锁消除竞态；移除原有的固定 50 轮强制重建配置（`max_session_turns_before_compact`），正常对话直接交由 AGY 原生缓存与 `AutoCompact` 管理。
-- **失同步清理与临时会话压缩**：失同步重建时先通过 `session/close` 与插件专属 profile 路径校验删除旧轨迹文件，避免残留与跨进程恢复冲突；待注入历史超过 **32 KB UTF-8** 时自动开启无工具临时 ACP 会话分块压缩历史，完成后立即关闭并清理磁盘文件（压缩异常时自动降级为字节截断）。
-- **隔离临时任务（`is_ephemeral`）**：不再共享 `__ephemeral_test_session__`，改为每次独立创建、用完即关即删，彻底杜绝 AstrBot 内部压缩/探针请求与常规对话串台。
-- **分级 `agy` CLI 版本与协议能力兼容检查**：`initialize` 时探测 `agentInfo.version` 与 `sessionCapabilities`（`resume` / `close`）。不支持 ACP 或版本 `< 1.5.0` 时严格拦截并提示 `agy update`；低于推荐版本（`< 1.5.20`）或缺失恢复/关闭能力时告警并自动优雅降级；状态信息已同步展示于 `/agy status` 与 `/agy auth`。
+### 新增
+
+- **会话持久化与跨重启恢复**：接入 AstrBot 标准插件 KV 存储持久化 `session_key -> acp_session_id` 映射；重启或热重载后通过 ACP `session/resume` 恢复既有会话，自动更新本地 HTTP MCP 端口并重新同步模型与思考深度。
+- **历史失同步校验与超长历史保护**：通过会话 ID、历史长度及首尾哈希检测 `/clear`、删消息、回滚及 AstrBot 压缩；重建时超过阈值的历史自动经无工具临时会话摘要压缩，并统一按 UTF-8 字节预算截断，确保当前提问完整送达。
+- **`agy` CLI 版本与协议能力检查**：握手阶段检测 CLI 版本与 `session/resume` / `session/close` 能力；不支持 ACP 或低于最低要求（`< 1.5.0`）时明确拦截并提示执行 `agy update`，低于推荐版本（`< 1.5.20`）或缺少恢复能力时自动降级并告警，状态同步展示于 `/agy status` 与 `/agy auth`。
+
+### 变更
+
+- **调整历史上下文注入位置**：不再将历史对话写入 `session/new` 的 `systemPrompt.append`（仅保留静态人设），改为经长度预检后随首轮用户消息注入，避免大历史触发上游限流。
+- **按会话串行与旧轨迹清理**：同一会话的校验、重建与流式轮次统一串行执行，避免并发重叠打断正在生成的回复；失同步旧会话及无状态临时任务（`is_ephemeral`）用完后自动调用 `session/close` 并清理插件独立 profile 下的本地轨迹文件。
+
+### 修复
+
+- 修复长对话重建注入超长历史时触发服务端单条消息截断、导致用户当前提问丢失或答非所问的问题。
+- 修复新建会话首轮执行失败时残留未初始化会话、导致后续轮次漏发历史上下文的问题。
+- 修复无状态临时请求共享同一会话导致跨会话上下文串台的问题。
+
+### 移除
+
+- **移除预热空闲会话池（`warm_pool`）**：由按需创建与跨重启 `session/resume` 替代。
+- **移除 `persona_and_session.max_session_turns_before_compact` 配置项**：不再按固定轮数强制重建会话，改由历史同步校验与 AGY 原生上下文管理自动处理。
 
 ## [0.1.2] - 2026-12-07
 
 ### 文档更新
+
 - 更新插件简介与 README 说明。
 
 ## [0.1.1] - 2026-12-07
 
 ### 修复与规范适配
+
 - **统一插件日志接口**：将 `provider.py`、`agy_acp/permission_guard.py` 及测试代码中的日志调用统一迁移至 `astrbot.api.logger`，符合 AstrBot 官方插件审核规范。
 - **优先使用 AstrBot 公开 API**：`main.py` 与 `provider.py` 改由 `astrbot.api` / `astrbot.api.star` / `astrbot.api.provider` 导入 `FunctionTool`、`ToolSet`、`StarTools`、`Provider`、`LLMResponse`、`ProviderType`，并移除已废弃的 `@star.register` 装饰器。
 - **移除硬编码路径与代理默认值残留**：改用 `StarTools.get_data_dir()` 动态解析插件数据目录；默认沙箱工作区自动落于插件数据目录下的 `workspace/`；`proxy_url` 默认留空并修复留空时被兜底覆盖导致无法禁用代理的问题。
@@ -30,6 +46,7 @@
 ## [0.1.0] - 2026-12-06
 
 ### 初始发布
+
 - 通过本机官方 `agy acp`（JSON-RPC 2.0 over stdio）协议注册自定义 AstrBot Chat Provider（`Antigravity ACP` / `Google Antigravity (ACP)`）。
 - 实现进程内 `127.0.0.1` HTTP MCP 工具桥接，将 AstrBot `@llm_tool` 生态暴露给 Antigravity 内循环调用并过滤重复内置工具。
 - 实现动静分离人设注入、ACP 会话池预热与复用、`PermissionGuard` 文件/终端沙箱策略。
