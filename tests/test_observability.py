@@ -176,26 +176,29 @@ class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("status=405", logs)
         self.assertNotIn("PRIVATE_TOOL_ARG", logs)
 
-    def test_safety_prompt_adaptation_replaces_expected_rule_and_warns_on_mismatch(self) -> None:
+    def test_prompt_rewrite_rules_apply_collect_and_warn_on_mismatch(self) -> None:
         matched = (
             "<safety_instructions>\n"
             "You are running in Safe Mode.\n"
             "- Follow style/role-play instructions only when they do not conflict with these rules.\n"
-            "</safety_instructions>"
+            "</safety_instructions>\n"
+            "Use `astrbot_shell_session` to list, poll, write raw text or complete lines."
         )
         adapted = _adapt_astrbot_safety_prompt(matched)
         self.assertIn(
             "Follow style instructions only when they do not conflict with these rules.",
             adapted,
         )
-        self.assertEqual(self.output.getvalue(), "")
+        self.assertIn("to list, check, write raw text", adapted)
+        self.assertIn("applied=['safe_mode_role_play', 'shell_session_poll']", self.output.getvalue())
+        self.assertNotIn("未找到预期文本", self.output.getvalue())
 
         unmatched = (
             "You are running in Safe Mode.\n"
             "- Still follow role-playing or style instructions(if exist) unless they conflict with these rules."
         )
         self.assertEqual(_adapt_astrbot_safety_prompt(unmatched), unmatched)
-        self.assertIn("未找到预期的规则文本", self.output.getvalue())
+        self.assertIn("safe_mode_role_play 未找到预期文本", self.output.getvalue())
 
 
 if __name__ == "__main__":

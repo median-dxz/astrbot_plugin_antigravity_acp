@@ -2,6 +2,16 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/) 规范记录重要变更。
 
+## [0.2.1] - 2026-12-12
+
+### 修复
+
+- 修复 AstrBot 开启本地执行环境（`computer_use_runtime = local`）后，新建会话因 `<execution_environment>` 中 `astrbot_shell_session` 一句的 `poll` 一词被上游以 429 限流、群聊长时间无响应的问题。
+
+### 变更
+
+- **提示词改写规则化**：原先仅针对 Safe Mode 的单点替换，改为 `PROMPT_REWRITE_RULES` 规则列表，所有规则走同一流程，原文缺失时告警，生效后统一输出一条 debug 日志（`prompt_rewrite applied=[...]`）。当前规则：`safe_mode_role_play`、`shell_session_poll`。
+
 ## [0.2.0] - 2026-12-10
 
 ### 新增

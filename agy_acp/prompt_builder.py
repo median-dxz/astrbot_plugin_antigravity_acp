@@ -7,7 +7,7 @@ import hashlib
 import json
 import mimetypes
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from astrbot.api import logger
 
@@ -20,7 +20,7 @@ You are operating inside AstrBot as a conversational assistant. Strictly adopt a
 MAX_USER_MESSAGE_BYTES = 128 * 1024
 HISTORY_COMPRESS_THRESHOLD_BYTES = 32 * 1024
 COMPRESSION_CHUNK_BYTES = 100 * 1024
-KEEP_RECENT_HISTORY_MESSAGES = 4
+KEEP_RECENT_HISTORY_MESSAGES = 12
 
 
 def utf8_len(text: str) -> int:
@@ -252,19 +252,49 @@ def format_history_for_user_message(
     return result
 
 
+class PromptRewriteRule(NamedTuple):
+    """One literal rewrite of AstrBot-injected prompt text that Antigravity rejects with 429.
+
+    `requires` marks the prompt section the rule belongs to: when it is present but
+    `original` is not, AstrBot's wording has drifted and a warning is logged.
+    """
+
+    name: str
+    requires: str
+    original: str
+    replacement: str
+
+
+# 每条均经实测：原文触发 429，替换后恢复。
+PROMPT_REWRITE_RULES: list[PromptRewriteRule] = [
+    PromptRewriteRule(
+        name="safe_mode_role_play",
+        requires="You are running in Safe Mode.",
+        original="Follow style/role-play instructions only when they do not conflict with these rules.",
+        replacement="Follow style instructions only when they do not conflict with these rules.",
+    ),
+    PromptRewriteRule(
+        name="shell_session_poll",
+        requires="astrbot_shell_session",
+        original="to list, poll, write raw text",
+        replacement="to list, check, write raw text",
+    ),
+]
+
+
 def _adapt_astrbot_safety_prompt(system_prompt: str) -> str:
-    # AstrBot 安全模式中的这句原文会在 Antigravity 上触发 429；仅替换该句，
-    # 其他安全规则保持原样。安全模式未启用时，不应要求提示词包含该句。
-    if "You are running in Safe Mode." not in system_prompt:
-        return system_prompt
-    original = "Follow style/role-play instructions only when they do not conflict with these rules."
-    replacement = "Follow style instructions only when they do not conflict with these rules."
-    if original not in system_prompt:
-        logger.warning(
-            "AstrBot 安全模式提示词中未找到预期的规则文本，已跳过替换并原样透传。"
-        )
-        return system_prompt
-    return system_prompt.replace(original, replacement)
+    applied: list[str] = []
+    for rule in PROMPT_REWRITE_RULES:
+        if rule.original in system_prompt:
+            system_prompt = system_prompt.replace(rule.original, rule.replacement)
+            applied.append(rule.name)
+        elif rule.requires in system_prompt:
+            logger.warning(
+                "AstrBot 提示词改写规则 %s 未找到预期文本，已跳过并原样透传。", rule.name
+            )
+    if applied:
+        logger.debug("[ACP] prompt_rewrite applied=%s", applied)
+    return system_prompt
 
 
 def build_session_system_prompt(
