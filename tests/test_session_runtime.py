@@ -771,7 +771,7 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             manager._client = types.SimpleNamespace(running=True, request=req)
             big_history = [
                 {"role": "user" if i % 2 == 0 else "assistant", "content": f"MSG_{i}_" + ("中" * 1500)}
-                for i in range(12)
+                for i in range(16)
             ]
             contexts = [*big_history, {"role": "user", "content": "LATEST_QUESTION"}]
 
@@ -803,7 +803,8 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             main_prompt_json = json.dumps(prompts_by_sid["sid-2"], ensure_ascii=False)
             self.assertIn("COMPRESSED_SUMMARY_TEXT", main_prompt_json)
             self.assertIn("LATEST_QUESTION", main_prompt_json)
-            self.assertIn("MSG_11_", main_prompt_json)
+            self.assertIn("MSG_15_", main_prompt_json)
+            self.assertIn("MSG_4_", main_prompt_json)
 
     def test_prompt_blocks_enforce_utf8_byte_budget_and_protect_current_user(self) -> None:
         huge_history = [
