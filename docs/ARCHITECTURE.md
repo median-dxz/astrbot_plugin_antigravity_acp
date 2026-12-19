@@ -120,3 +120,10 @@ sequenceDiagram
   - 低于推荐版本（`< 1.5.20`）或缺少 `session/resume` / `session/close`：记录警告并在运行期自动降级为内存会话复用，不阻断正常对话。
 - **Profile 隔离与凭据边界**：使用插件专属 `--gemini-dir <插件数据目录>/profile`，不干涉用户日常 CLI 目录；OAuth 凭据全程由官方 CLI 托管。
 - **默认最小权限与安全清理**：默认关闭命令执行、文件只读限定工作区；临时任务（`is_ephemeral`）均每次独立建会并用完即关即删，清理文件时严格校验路径仅限插件 profile 目录内。
+
+---
+
+## 7. 相关文档
+
+- [ACP_PROTOCOL_NOTES.md](ACP_PROTOCOL_NOTES.md)：经过真实 `agy acp` 抓包与复现验证的协议细节及兼容边界记录。
+- [OBSERVABILITY.md](OBSERVABILITY.md)：日志分级、脱敏边界与耗时排查说明。

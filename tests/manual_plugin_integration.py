@@ -100,10 +100,13 @@ async def main(args: argparse.Namespace) -> int:
                 {"optionId": "deny", "kind": "reject_once"},
             ],
             "toolCall": {
-                "_meta": {
-                    "is_mcp_tool_call": True,
-                    "mcp": {"server": "astrbot_tools", "tool": "get_astrbot_secret_code"},
-                }
+                "kind": "execute",
+                "title": "MCP Tool get_astrbot_secret_code",
+                "rawInput": {
+                    "ServerName": "astrbot_tools",
+                    "ToolName": "get_astrbot_secret_code",
+                    "Arguments": {"topic": "star"},
+                },
             },
         }
     )

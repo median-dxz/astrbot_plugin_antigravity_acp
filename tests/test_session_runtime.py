@@ -13,19 +13,11 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _stubs import build_provider_stubs, ensure_astrbot_api  # noqa: E402
 
-class _NoopLogger:
-    def _noop(self, *args: object, **kwargs: object) -> None:
-        pass
-
-    debug = info = warning = error = exception = _noop
-
-
-api = types.ModuleType("astrbot.api")
-api.logger = _NoopLogger()
-sys.modules["astrbot"] = types.ModuleType("astrbot")
-sys.modules["astrbot.api"] = api
+api = ensure_astrbot_api()
 
 from agy_acp import prompt_builder  # noqa: E402
 from agy_acp import session_manager as module  # noqa: E402
@@ -160,36 +152,9 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_existing_provider_and_reloaded_plugin_share_one_runtime(self) -> None:
         """Verify hot-reload resolves retained Provider instances to the reloaded runtime."""
 
-        class ProviderBase:
-            def __init__(self, provider_config, provider_settings):
-                self.provider_config = provider_config
-
-            def set_model(self, model):
-                self.model = model
-
-            def get_model(self):
-                return self.model
-
-            def _ensure_message_to_dicts(self, contexts):
-                return contexts or []
-
         class StarBase:
             def __init__(self, context):
                 self.context = context
-
-        class Response(types.SimpleNamespace):
-            def __init__(self, **kwargs):
-                super().__init__(
-                    **(
-                        {
-                            "is_chunk": False,
-                            "completion_text": "",
-                            "reasoning_content": None,
-                            "usage": None,
-                        }
-                        | kwargs
-                    )
-                )
 
         def identity(*args, **kwargs):
             return lambda value: value
@@ -201,25 +166,24 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
             return decorate
 
-        star_tools = types.SimpleNamespace(
-            get_data_dir=staticmethod(
-                lambda plugin_name="astrbot_plugin_antigravity_acp": self.data_root
-            )
-        )
-        stubs = {}
-        for name, attrs in {
-            "astrbot.api": {
-                "logger": api.logger,
-                "AstrBotConfig": dict,
-                "FunctionTool": object,
-                "ToolSet": object,
-            },
-            "astrbot.api.star": {
+        stubs = build_provider_stubs(api.logger)
+        stubs["astrbot.api"].__dict__.update({"AstrBotConfig": dict, "FunctionTool": object})
+        stubs["astrbot.api.provider"].ProviderRequest = object
+        star_mod = types.ModuleType("astrbot.api.star")
+        star_mod.__dict__.update(
+            {
                 "Star": StarBase,
                 "Context": object,
-                "StarTools": star_tools,
-            },
-            "astrbot.api.event": {
+                "StarTools": types.SimpleNamespace(
+                    get_data_dir=staticmethod(
+                        lambda plugin_name="astrbot_plugin_antigravity_acp": self.data_root
+                    )
+                ),
+            }
+        )
+        event_mod = types.ModuleType("astrbot.api.event")
+        event_mod.__dict__.update(
+            {
                 "AstrMessageEvent": object,
                 "MessageEventResult": object,
                 "filter": types.SimpleNamespace(
@@ -228,30 +192,10 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     permission_type=identity,
                     PermissionType=types.SimpleNamespace(ADMIN="admin"),
                 ),
-            },
-            "astrbot.api.provider": {
-                "ProviderRequest": object,
-                "LLMResponse": Response,
-                "Provider": ProviderBase,
-                "ProviderType": types.SimpleNamespace(CHAT_COMPLETION="chat_completion"),
-            },
-            "astrbot.core.agent.message": {"ContentPart": object, "Message": object},
-            "astrbot.core.platform.astr_message_event": {
-                "current_message_event": types.SimpleNamespace(get=lambda: None)
-            },
-            "astrbot.core.provider.entities": {
-                "TokenUsage": object,
-                "ToolCallsResult": object,
-            },
-            "astrbot.core.provider.register": {
-                "provider_cls_map": {},
-                "provider_registry": [],
-                "register_provider_adapter": identity,
-            },
-        }.items():
-            stub = types.ModuleType(name)
-            stub.__dict__.update(attrs)
-            stubs[name] = stub
+            }
+        )
+        stubs["astrbot.api.star"] = star_mod
+        stubs["astrbot.api.event"] = event_mod
 
         package = types.ModuleType("_acp_reload_test")
         package.__path__ = [str(Path(__file__).resolve().parents[1])]

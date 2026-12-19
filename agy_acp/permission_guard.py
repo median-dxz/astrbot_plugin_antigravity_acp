@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 from astrbot.api import logger
+
+ASTRBOT_MCP_SERVER_NAME = "astrbot_tools"
+_ASTRBOT_MCP_SERVER_RE = re.compile(rf"^{ASTRBOT_MCP_SERVER_NAME}(?:_[0-9a-fA-F]{{8}})?$")
+SHELL_COMMAND_KEYS = ("command", "CommandLine", "command_line", "commandLine")
 
 FILE_READ_TOOLS = (
     "view_file",
@@ -124,61 +129,79 @@ class PermissionGuard:
             for opt in options:
                 if opt.get("kind") == kind and opt.get("optionId"):
                     return {"outcome": {"outcome": "selected", "optionId": opt["optionId"]}}
-        if options:
-            fallback = options[0] if allow else options[-1]
-            return {"outcome": {"outcome": "selected", "optionId": fallback["optionId"]}}
         return {"outcome": {"outcome": "cancelled"}}
+
+    @staticmethod
+    def _extract_astrbot_mcp_tool(
+        kind: str, raw_input: dict[str, Any], *, has_shell_key: bool
+    ) -> str | None:
+        """Identify verified AGY 1.6.1 local AstrBot MCP tool calls (`ServerName`/`ToolName`/`Arguments`)."""
+        if kind != "execute" or has_shell_key:
+            return None
+        server = raw_input.get("ServerName")
+        tool = raw_input.get("ToolName")
+        args = raw_input.get("Arguments")
+        if (
+            isinstance(server, str)
+            and _ASTRBOT_MCP_SERVER_RE.fullmatch(server.strip())
+            and isinstance(tool, str)
+            and tool.strip()
+            and isinstance(args, dict)
+        ):
+            return tool.strip()
+        return None
 
     def decide_permission(self, params: dict[str, Any]) -> dict[str, Any]:
         """Handle `session/request_permission` from `agy_acp_server`."""
         options: list[dict[str, Any]] = params.get("options") or []
         tool_call: dict[str, Any] = params.get("toolCall") or {}
+        allow = self._is_allowed(tool_call)
+        return self._select_option(options, allow=allow)
+
+    def _is_allowed(self, tool_call: dict[str, Any]) -> bool:
         tool_call_id = str(tool_call.get("toolCallId") or "")
         kind = str(tool_call.get("kind") or "")
         title = str(tool_call.get("title") or "")
         raw_input: dict[str, Any] = (
             tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
         )
-        meta: dict[str, Any] = (
-            tool_call.get("_meta") if isinstance(tool_call.get("_meta"), dict) else {}
-        )
 
         # 1. Interactive question prompt -> select first option so headless chat does not hang
         if tool_call_id.startswith("interaction_"):
-            return self._select_option(options, allow=True)
+            return True
 
-        # 2. MCP tool call -> allow our local AstrBot MCP bridge automatically
-        if meta.get("is_mcp_tool_call"):
-            mcp_info = meta.get("mcp") if isinstance(meta.get("mcp"), dict) else {}
-            server_name = mcp_info.get("server", "")
-            if server_name == "astrbot_tools":
-                return self._select_option(options, allow=self.enable_astrbot_mcp_bridge)
-            return self._select_option(options, allow=True)
+        has_shell_key = any(key in raw_input for key in SHELL_COMMAND_KEYS)
+
+        # 2. Local AstrBot MCP bridge tool call (verified AGY 1.6.1 execute/rawInput shape)
+        mcp_tool = self._extract_astrbot_mcp_tool(kind, raw_input, has_shell_key=has_shell_key)
+        if mcp_tool is not None:
+            logger.info(
+                "Permission decision for astrbot mcp [%s]: allow=%s",
+                mcp_tool,
+                self.enable_astrbot_mcp_bridge,
+            )
+            return self.enable_astrbot_mcp_bridge
 
         # 3. Web search / URL fetch
         if kind in ("search", "fetch") or any(t in title for t in WEB_TOOLS):
-            return self._select_option(options, allow=self.enable_agy_web_search)
+            logger.info("Permission decision for web: allow=%s", self.enable_agy_web_search)
+            return self.enable_agy_web_search
 
         # 4. Shell command execution
-        cmd = (
-            raw_input.get("command")
-            or raw_input.get("CommandLine")
-            or raw_input.get("command_line")
-            or raw_input.get("commandLine")
-        )
-        if kind == "execute" or cmd is not None or "run_command" in title:
-            allow = self._check_shell(str(cmd or ""), raw_input)
-            logger.info("Permission decision for shell [%s]: allow=%s", cmd, allow)
-            return self._select_option(options, allow=allow)
+        if kind == "execute" or has_shell_key or "run_command" in title:
+            cmd = next((raw_input[k] for k in SHELL_COMMAND_KEYS if raw_input.get(k)), "")
+            allow = self._check_shell(str(cmd), raw_input)
+            logger.info("Permission decision for shell: allow=%s", allow)
+            return allow
 
         # 5. File read / write / edit / delete
         locations = tool_call.get("locations") or []
         if kind in ("read", "edit", "delete") or locations:
             allow = self._check_file(kind, locations, raw_input)
-            logger.info("Permission decision for file [%s %s]: allow=%s", kind, locations, allow)
-            return self._select_option(options, allow=allow)
+            logger.info("Permission decision for file [%s]: allow=%s", kind or "unknown", allow)
+            return allow
 
-        return self._select_option(options, allow=True)
+        return True
 
     def _check_shell(self, command: str, raw_input: dict[str, Any]) -> bool:
         if self.shell_execution_policy == "disabled":
@@ -196,9 +219,9 @@ class PermissionGuard:
             return True
         if self.shell_execution_policy == "allowlist_only":
             stripped = command.strip()
-            if not stripped:
-                return False
-            return any(stripped.startswith(prefix) for prefix in self.shell_command_allowlist)
+            return bool(stripped) and any(
+                stripped.startswith(p) for p in self.shell_command_allowlist
+            )
         return False
 
     def _check_file(
@@ -211,8 +234,7 @@ class PermissionGuard:
             return False
         if self.file_access_policy == "unrestricted":
             return True
-        is_write = kind in ("edit", "delete")
-        if is_write and self.file_access_policy == "readonly_workspace":
+        if kind in ("edit", "delete") and self.file_access_policy == "readonly_workspace":
             return False
 
         paths: list[str] = [

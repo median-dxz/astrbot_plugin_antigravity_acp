@@ -10,28 +10,21 @@ import types
 import unittest
 from pathlib import Path
 
+from unittest.mock import patch
+
 from aiohttp import ClientSession
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _stubs import CaptureLogger, ensure_astrbot_api  # noqa: E402
 
-class _CaptureLogger:
-    def __init__(self) -> None:
-        self.buffer = io.StringIO()
+ensure_astrbot_api()
 
-    def _write(self, msg: object, *args: object, **kwargs: object) -> None:
-        text = str(msg) % args if args else str(msg)
-        self.buffer.write(text + "\n")
-
-    debug = info = warning = error = exception = _write
-
-
-_capture_logger = _CaptureLogger()
-api = types.ModuleType("astrbot.api")
-api.logger = _capture_logger
-sys.modules["astrbot"] = types.ModuleType("astrbot")
-sys.modules["astrbot.api"] = api
-
+from agy_acp import acp_client as acp_client_mod  # noqa: E402
+from agy_acp import mcp_tool_bridge as mcp_tool_bridge_mod  # noqa: E402
+from agy_acp import prompt_builder as prompt_builder_mod  # noqa: E402
+from agy_acp import session_manager as session_manager_mod  # noqa: E402
 from agy_acp.acp_client import AcpClient, AcpError  # noqa: E402
 from agy_acp.mcp_tool_bridge import LocalHttpMcpBridge  # noqa: E402
 from agy_acp.prompt_builder import _adapt_astrbot_safety_prompt  # noqa: E402
@@ -40,8 +33,12 @@ from agy_acp.session_manager import AcpExecutionError, AntigravitySessionManager
 
 class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        self.output = io.StringIO()
-        _capture_logger.buffer = self.output
+        capture = CaptureLogger()
+        self.output = capture.buffer
+        for mod in (acp_client_mod, mcp_tool_bridge_mod, prompt_builder_mod, session_manager_mod):
+            patcher = patch.object(mod, "logger", capture)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     async def test_rpc_errors_propagate_and_clear_pending_state(self) -> None:
         client = AcpClient(lambda *_: None, lambda *_: None, lambda _: None)

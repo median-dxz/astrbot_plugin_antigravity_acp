@@ -20,7 +20,7 @@ from astrbot.api import logger
 from . import installer
 from .acp_client import AcpClient, AcpError, AcpProcessExited
 from .mcp_tool_bridge import LocalHttpMcpBridge
-from .permission_guard import PermissionGuard
+from .permission_guard import ASTRBOT_MCP_SERVER_NAME, PermissionGuard
 from .prompt_builder import (
     HISTORY_COMPRESS_THRESHOLD_BYTES,
     MAX_USER_MESSAGE_BYTES,
@@ -702,7 +702,7 @@ class AntigravitySessionManager:
         return [
             {
                 "type": "http",
-                "name": "astrbot_tools",
+                "name": ASTRBOT_MCP_SERVER_NAME,
                 "url": self.mcp_bridge.url_for(session_key),
                 "headers": [],
             }
