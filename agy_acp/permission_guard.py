@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,12 @@ SUBAGENT_TOOLS = (
     "send_message",
     "browser_subagent",
 )
+
+
+@dataclass(frozen=True)
+class PermissionDenial:
+    tool: str
+    reason: str
 
 
 class PermissionGuard:
@@ -151,14 +158,16 @@ class PermissionGuard:
             return tool.strip()
         return None
 
-    def decide_permission(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Handle `session/request_permission` from `agy_acp_server`."""
+    def decide_permission(
+        self, params: dict[str, Any]
+    ) -> tuple[dict[str, Any], PermissionDenial | None]:
+        """Handle `session/request_permission` and return `(acp_response, denial_or_none)`."""
         options: list[dict[str, Any]] = params.get("options") or []
         tool_call: dict[str, Any] = params.get("toolCall") or {}
-        allow = self._is_allowed(tool_call)
-        return self._select_option(options, allow=allow)
+        denial = self._check_permission(tool_call)
+        return self._select_option(options, allow=denial is None), denial
 
-    def _is_allowed(self, tool_call: dict[str, Any]) -> bool:
+    def _check_permission(self, tool_call: dict[str, Any]) -> PermissionDenial | None:
         tool_call_id = str(tool_call.get("toolCallId") or "")
         kind = str(tool_call.get("kind") or "")
         title = str(tool_call.get("title") or "")
@@ -168,7 +177,7 @@ class PermissionGuard:
 
         # 1. Interactive question prompt -> select first option so headless chat does not hang
         if tool_call_id.startswith("interaction_"):
-            return True
+            return None
 
         has_shell_key = any(key in raw_input for key in SHELL_COMMAND_KEYS)
 
@@ -180,32 +189,45 @@ class PermissionGuard:
                 mcp_tool,
                 self.enable_astrbot_mcp_bridge,
             )
-            return self.enable_astrbot_mcp_bridge
+            if self.enable_astrbot_mcp_bridge:
+                return None
+            return PermissionDenial(
+                tool=mcp_tool,
+                reason=f"AstrBot 工具 {mcp_tool} 的调用被拒绝",
+            )
 
         # 3. Web search / URL fetch
         if kind in ("search", "fetch") or any(t in title for t in WEB_TOOLS):
             logger.info("Permission decision for web: allow=%s", self.enable_agy_web_search)
-            return self.enable_agy_web_search
+            if self.enable_agy_web_search:
+                return None
+            return PermissionDenial(tool="web", reason="联网搜索与网页读取已被管理员禁用")
 
         # 4. Shell command execution
         if kind == "execute" or has_shell_key or "run_command" in title:
             cmd = next((raw_input[k] for k in SHELL_COMMAND_KEYS if raw_input.get(k)), "")
-            allow = self._check_shell(str(cmd), raw_input)
-            logger.info("Permission decision for shell: allow=%s", allow)
-            return allow
+            denial = self._evaluate_shell(str(cmd), raw_input)
+            logger.info("Permission decision for shell: allow=%s", denial is None)
+            return denial
 
         # 5. File read / write / edit / delete
         locations = tool_call.get("locations") or []
         if kind in ("read", "edit", "delete") or locations:
-            allow = self._check_file(kind, locations, raw_input)
-            logger.info("Permission decision for file [%s]: allow=%s", kind or "unknown", allow)
-            return allow
+            denial = self._evaluate_file(kind, locations, raw_input)
+            logger.info(
+                "Permission decision for file [%s]: allow=%s",
+                kind or "unknown",
+                denial is None,
+            )
+            return denial
 
-        return True
+        return None
 
-    def _check_shell(self, command: str, raw_input: dict[str, Any]) -> bool:
+    def _evaluate_shell(
+        self, command: str, raw_input: dict[str, Any]
+    ) -> PermissionDenial | None:
         if self.shell_execution_policy == "disabled":
-            return False
+            return PermissionDenial(tool="shell", reason="Shell 命令执行已被管理员禁用")
         cwd = (
             raw_input.get("cwd")
             or raw_input.get("Cwd")
@@ -214,28 +236,31 @@ class PermissionGuard:
             or raw_input.get("workingDir")
         )
         if cwd and not self._is_within_workspace(str(cwd)):
-            return False
+            return PermissionDenial(tool="shell", reason="Shell 命令工作目录超出允许的工作区范围")
         if self.shell_execution_policy == "workspace_unrestricted":
-            return True
+            return None
         if self.shell_execution_policy == "allowlist_only":
             stripped = command.strip()
-            return bool(stripped) and any(
-                stripped.startswith(p) for p in self.shell_command_allowlist
-            )
-        return False
+            if stripped and any(stripped.startswith(p) for p in self.shell_command_allowlist):
+                return None
+            return PermissionDenial(tool="shell", reason="Shell 命令不在管理员允许的白名单内")
+        return PermissionDenial(tool="shell", reason="Shell 命令执行被插件策略拒绝")
 
-    def _check_file(
+    def _evaluate_file(
         self,
         kind: str,
         locations: list[dict[str, Any]],
         raw_input: dict[str, Any],
-    ) -> bool:
+    ) -> PermissionDenial | None:
         if self.file_access_policy == "disabled":
-            return False
+            return PermissionDenial(tool="file", reason="本地文件访问已被管理员禁用")
         if self.file_access_policy == "unrestricted":
-            return True
+            return None
         if kind in ("edit", "delete") and self.file_access_policy == "readonly_workspace":
-            return False
+            return PermissionDenial(
+                tool="file",
+                reason="当前仅允许只读访问工作区，禁止修改或删除文件",
+            )
 
         paths: list[str] = [
             str(loc["path"]) for loc in locations if isinstance(loc, dict) and loc.get("path")
@@ -243,4 +268,6 @@ class PermissionGuard:
         for key in ("path", "Path", "TargetFile", "DirectoryPath", "SearchPath"):
             if val := raw_input.get(key):
                 paths.append(str(val))
-        return all(self._is_within_workspace(p) for p in paths)
+        if all(self._is_within_workspace(p) for p in paths):
+            return None
+        return PermissionDenial(tool="file", reason="文件访问路径超出允许的工作区范围")

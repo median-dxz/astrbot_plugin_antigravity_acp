@@ -1,21 +1,31 @@
-"""Unit tests for PermissionGuard MCP compatibility and option selection safety."""
+"""Unit tests for PermissionGuard MCP compatibility and permission-denied empty turns."""
 
 from __future__ import annotations
 
+import asyncio
+import importlib
+import json
 import sys
+import tempfile
+import types
 import unittest
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _stubs import CaptureLogger, ensure_astrbot_api  # noqa: E402
+from _stubs import CaptureLogger, build_provider_stubs, ensure_astrbot_api  # noqa: E402
 
 ensure_astrbot_api()
 
 from agy_acp import permission_guard as permission_guard_mod  # noqa: E402
+from agy_acp import session_manager as session_manager_mod  # noqa: E402
+from agy_acp.acp_client import AcpClient  # noqa: E402
 from agy_acp.permission_guard import PermissionGuard  # noqa: E402
+from agy_acp.session_manager import AcpPermissionDeniedError, AntigravitySessionManager  # noqa: E402
+from agy_acp.session_pool import _MemoryKVStore  # noqa: E402
 
 # Reject appears before allow with opaque IDs so positional option selection fails immediately.
 STD_OPTIONS = [
@@ -67,17 +77,20 @@ class PermissionGuardTests(unittest.TestCase):
         )
         for server in ("astrbot_tools", "astrbot_tools_efbc66ac"):
             with self.subTest(server=server):
-                resp = enabled.decide_permission(
+                resp, denial = enabled.decide_permission(
                     _mcp_req(server, args={"url": "https://example.com/?token=SECRET_ARG"})
                 )
                 self.assertEqual(resp, {"outcome": {"outcome": "selected", "optionId": "opt_a"}})
+                self.assertIsNone(denial)
         self.assertNotIn("SECRET_ARG", self.capture.buffer.getvalue())
 
         disabled = PermissionGuard(
             {"enable_astrbot_mcp_bridge": False, "shell_execution_policy": "workspace_unrestricted"}
         )
-        resp = disabled.decide_permission(_mcp_req("astrbot_tools_efbc66ac"))
+        resp, denial = disabled.decide_permission(_mcp_req("astrbot_tools_efbc66ac"))
         self.assertEqual(resp, {"outcome": {"outcome": "selected", "optionId": "opt_r"}})
+        self.assertIsNotNone(denial)
+        self.assertIn("tavily_extract_web_page", denial.reason)
 
     def test_non_local_mcp_shell_key_and_edit_bypass_attempts_stay_denied(self) -> None:
         guard = PermissionGuard(
@@ -96,18 +109,242 @@ class PermissionGuardTests(unittest.TestCase):
         ]
         for label, payload in cases:
             with self.subTest(case=label):
-                resp = guard.decide_permission(payload)
+                resp, denial = guard.decide_permission(payload)
                 self.assertEqual(resp, {"outcome": {"outcome": "selected", "optionId": "opt_r"}})
+                self.assertIsNotNone(denial)
 
-    def test_denial_logs_redact_command_args_and_cancel_when_no_reject_option(self) -> None:
+    def test_denial_redacts_sensitive_fields_and_cancels_when_no_reject_option(self) -> None:
         guard = PermissionGuard({"shell_execution_policy": "disabled"})
         req = _shell_req("demo --token SECRET_TOKEN", title="Run demo --token SECRET_TOKEN")
-        resp = guard.decide_permission(req)
+        resp, denial = guard.decide_permission(req)
         self.assertEqual(resp, {"outcome": {"outcome": "selected", "optionId": "opt_r"}})
+        self.assertIsNotNone(denial)
+        self.assertNotIn("SECRET_TOKEN", denial.reason)
+        self.assertNotIn("--token", denial.reason)
         self.assertNotIn("SECRET_TOKEN", self.capture.buffer.getvalue())
 
         allow_only = {**req, "options": [{"optionId": "only_allow", "kind": "allow_once"}]}
-        self.assertEqual(guard.decide_permission(allow_only), {"outcome": {"outcome": "cancelled"}})
+        resp2, denial2 = guard.decide_permission(allow_only)
+        self.assertEqual(resp2, {"outcome": {"outcome": "cancelled"}})
+        self.assertIsNotNone(denial2)
+
+
+class PermissionDeniedTurnTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.capture = CaptureLogger()
+        for mod in (permission_guard_mod, session_manager_mod):
+            patcher = patch.object(mod, "logger", self.capture)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.data_root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _setup_runtime(
+        self,
+        perm_cfg: dict,
+        on_prompt: Callable[[str, str, int], Awaitable[dict]],
+        *,
+        kv: _MemoryKVStore | None = None,
+    ) -> tuple[AntigravitySessionManager, dict[str, list]]:
+        manager = AntigravitySessionManager(self.data_root)
+        manager.configure(
+            {"model_settings": {"default_thinking_effort": "low"}, "harness_permissions": perm_cfg},
+            kv_store=kv,
+        )
+        manager.guard.workspace_root = self.data_root
+        client = AcpClient(manager._on_notification, manager._on_request, lambda _: None)
+        client._proc = types.SimpleNamespace(returncode=None, pid=None)
+        manager._client = client
+
+        records: dict[str, list] = {"created": [], "closed": [], "prompts": []}
+
+        async def send(message: dict) -> None:
+            method = message.get("method")
+            if method == "session/new":
+                sid = f"sid-{len(records['created']) + 1}"
+                records["created"].append(sid)
+                result = {
+                    "sessionId": sid,
+                    "configOptions": [
+                        {"id": "model", "currentValue": "gemini-3.8-flash"},
+                        {"id": "thought_level", "currentValue": "low"},
+                    ],
+                }
+            elif method == "session/close":
+                records["closed"].append(message["params"]["sessionId"])
+                result = {}
+            elif method == "session/prompt":
+                sid = message["params"]["sessionId"]
+                prompt_json = json.dumps(message["params"]["prompt"], ensure_ascii=False)
+                records["prompts"].append((sid, prompt_json))
+                result = await on_prompt(sid, prompt_json, len(records["prompts"]))
+            else:
+                return
+            client._dispatch({"id": message["id"], "result": result})
+
+        client._send = send
+        return manager, records
+
+    @staticmethod
+    async def _run_turn(
+        manager: AntigravitySessionManager,
+        prompt: str,
+        *,
+        contexts: list[dict] | None = None,
+        abort_signal: asyncio.Event | None = None,
+    ) -> list[dict]:
+        return [
+            c
+            async for c in manager.stream_turn(
+                prompt=prompt,
+                session_id="chat",
+                conversation_id="conv",
+                contexts=contexts or [],
+                system_prompt="",
+                func_tool=None,
+                image_urls=None,
+                audio_urls=None,
+                model="gemini-3.8-flash",
+                abort_signal=abort_signal,
+            )
+        ]
+
+    @staticmethod
+    def _emit_text(manager: AntigravitySessionManager, sid: str, text: str) -> None:
+        manager._on_notification(
+            "session/update",
+            {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}},
+            },
+        )
+
+    async def test_new_session_empty_turn_after_denial_raises_and_cleans_up(self) -> None:
+        async def on_prompt(sid: str, _prompt: str, _turn: int) -> dict:
+            await manager._on_request(
+                "session/request_permission", _mcp_req("astrbot_tools_efbc66ac", session_id=sid)
+            )
+            return {"stopReason": "end_turn"}
+
+        manager, rec = self._setup_runtime(
+            {"enable_astrbot_mcp_bridge": False, "shell_execution_policy": "disabled"}, on_prompt
+        )
+        with self.assertRaises(AcpPermissionDeniedError) as ctx:
+            await self._run_turn(manager, "帮我读网页")
+        self.assertIn("tavily_extract_web_page", str(ctx.exception))
+        self.assertIsNone(manager.pool.get("chat::conv"))
+        self.assertEqual(rec["closed"], ["sid-1"])
+        self.assertNotIn("ACP turn completed", self.capture.buffer.getvalue())
+
+    async def test_reused_session_empty_turn_after_denial_invalidates_and_rebuilds_next_turn(
+        self,
+    ) -> None:
+        async def on_prompt(sid: str, _prompt: str, turn: int) -> dict:
+            if turn == 2:
+                await manager._on_request(
+                    "session/request_permission",
+                    _shell_req("demo --token SECRET_VAL", title="Run --token SECRET_VAL", session_id=sid),
+                )
+                return {"stopReason": "end_turn"}
+            self._emit_text(manager, sid, f"OK_{turn}")
+            return {"stopReason": "end_turn"}
+
+        manager, rec = self._setup_runtime(
+            {"enable_astrbot_mcp_bridge": False, "shell_execution_policy": "disabled"},
+            on_prompt,
+            kv=_MemoryKVStore(),
+        )
+        out1 = await self._run_turn(manager, "A_USER", contexts=[{"role": "user", "content": "A_USER"}])
+        self.assertEqual(out1[0]["text"], "OK_1")
+        self.assertIsNotNone(manager.pool.get_persisted("chat::conv"))
+
+        with self.assertRaises(AcpPermissionDeniedError) as ctx:
+            await self._run_turn(
+                manager,
+                "C_DENIED",
+                contexts=[
+                    {"role": "user", "content": "A_USER"},
+                    {"role": "assistant", "content": "OK_1"},
+                    {"role": "user", "content": "C_DENIED"},
+                ],
+            )
+        self.assertNotIn("SECRET_VAL", str(ctx.exception))
+        self.assertIsNone(manager.pool.get("chat::conv"))
+        self.assertIsNone(manager.pool.get_persisted("chat::conv"))
+        self.assertEqual(rec["closed"], ["sid-1"])
+
+        out3 = await self._run_turn(
+            manager,
+            "D_NEXT",
+            contexts=[
+                {"role": "user", "content": "A_USER"},
+                {"role": "assistant", "content": "OK_1"},
+                {"role": "user", "content": "D_NEXT"},
+            ],
+        )
+        self.assertEqual(out3[0]["text"], "OK_3")
+        self.assertEqual(rec["created"], ["sid-1", "sid-2"])
+        self.assertEqual(rec["prompts"][2][0], "sid-2")
+        self.assertIn("A_USER", rec["prompts"][2][1])
+        self.assertIn("D_NEXT", rec["prompts"][2][1])
+        self.assertNotIn("C_DENIED", rec["prompts"][2][1])
+
+    async def test_turn_with_reply_or_user_cancel_after_denial_is_not_misreported(self) -> None:
+        abort = asyncio.Event()
+
+        async def on_prompt(sid: str, _prompt: str, turn: int) -> dict:
+            resp = await manager._on_request(
+                "session/request_permission", _shell_req("dir", session_id=sid)
+            )
+            self.assertEqual(resp["outcome"]["optionId"], "opt_r")
+            if turn == 1:
+                self._emit_text(manager, sid, "无法执行命令，但我可以文字回答你。")
+                return {"stopReason": "end_turn"}
+            abort.set()
+            return {"stopReason": "cancelled"}
+
+        manager, rec = self._setup_runtime({"shell_execution_policy": "disabled"}, on_prompt)
+        chunks1 = await self._run_turn(manager, "列出目录")
+        self.assertEqual([c["text"] for c in chunks1 if c.get("type") == "message"], ["无法执行命令，但我可以文字回答你。"])
+
+        # Turn 2: user aborts right as prompt finishes -> must not raise AcpPermissionDeniedError or drop session
+        chunks2 = await self._run_turn(
+            manager,
+            "取消的请求",
+            contexts=[
+                {"role": "user", "content": "列出目录"},
+                {"role": "assistant", "content": "无法执行命令，但我可以文字回答你。"},
+                {"role": "user", "content": "取消的请求"},
+            ],
+            abort_signal=abort,
+        )
+        self.assertEqual(chunks2[-1]["stop_reason"], "cancelled")
+        self.assertEqual(rec["closed"], [])
+
+    async def test_provider_surfaces_permission_denial_as_err_response(self) -> None:
+        package = types.ModuleType("_acp_perm_provider_test")
+        package.__path__ = [str(Path(__file__).resolve().parents[1])]
+        with patch.dict(sys.modules, build_provider_stubs(self.capture) | {package.__name__: package}):
+            provider_mod = importlib.import_module("_acp_perm_provider_test.provider")
+            session_mod = importlib.import_module("_acp_perm_provider_test.agy_acp.session_manager")
+
+            async def failing_stream(**kwargs):
+                raise session_mod.AcpPermissionDeniedError(
+                    "工具权限被拒绝，模型未生成回复：Shell 命令执行已被管理员禁用。"
+                )
+                yield  # pragma: no cover
+
+            session_mod.get_runtime_manager().stream_turn = failing_stream
+            provider = provider_mod.AntigravityACPProvider(
+                {"type": provider_mod.PROVIDER_TYPE_NAME, "model": "gemini-3.8-flash"}, {}
+            )
+            resp = await provider.text_chat(prompt="test")
+            self.assertEqual(resp.role, "err")
+            self.assertIn("【Google Antigravity 权限提示】", resp.completion_text)
+            self.assertIn("Shell 命令执行已被管理员禁用", resp.completion_text)
 
 
 if __name__ == "__main__":

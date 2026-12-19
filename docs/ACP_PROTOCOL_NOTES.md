@@ -51,4 +51,24 @@
 
 ---
 
+## 2. `session/request_permission` 拒绝后的 `session/prompt` 行为
+
+- **验证版本**：`agy` 1.6.1
+- **验证方式**：真实 `agy acp` 权限拒绝复现实验与插件运行日志核验
+- **关联代码**：`agy_acp/session_manager.py`、`provider.py`
+
+### 实际观测
+
+当插件对 `session/request_permission` 返回拒绝后：
+
+1. AGY 取消工具执行并终止本轮推理，不再推送任何 `agent_message_chunk`。
+2. `session/prompt` 仍返回 `{"stopReason": "end_turn"}`（而非错误状态）。
+
+### 当前实现策略
+
+- 单轮对话独立记录权限拒绝列表；若未触发主动取消（`abort_signal` 未置位且 `stopReason != "cancelled"`）、未产出任何有效正文且存在权限拒绝，则抛出 `AcpPermissionDeniedError`，由 Provider 以 `LLMResponse(role="err")` 返回脱敏后的失败原因。
+- 该失败轮次会使当前 ACP 会话（含已复用会话）失效并清理，避免 AGY 侧残留中断轮次导致下一轮与 AstrBot 历史失同步。
+
+---
+
 其他通用架构与异常行为说明（如 `session/resume` 重同步、`-32000` / `-32002`、日志脱敏规范）见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [OBSERVABILITY.md](OBSERVABILITY.md)。

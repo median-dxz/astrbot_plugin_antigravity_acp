@@ -93,7 +93,7 @@ async def main(args: argparse.Namespace) -> int:
     assert "write_file" in disabled
     assert "run_command" not in disabled
 
-    mcp_decision = guard.decide_permission(
+    mcp_decision, mcp_denial = guard.decide_permission(
         {
             "options": [
                 {"optionId": "allow_always", "kind": "allow_always"},
@@ -110,6 +110,7 @@ async def main(args: argparse.Namespace) -> int:
             },
         }
     )
+    assert mcp_denial is None
     assert mcp_decision == {"outcome": {"outcome": "selected", "optionId": "allow_always"}}
 
     bridge = LocalHttpMcpBridge()
