@@ -21,20 +21,19 @@ for _path in ([_astrbot_root] if _astrbot_root else []) + [str(_project_parent)]
     if _path and _path not in sys.path:
         sys.path.insert(0, _path)
 
-from astrbot.api import FunctionTool, ToolSet  # noqa: E402
-from astrbot.core.provider.register import provider_cls_map  # noqa: E402
-
-from astrbot_plugin_antigravity_acp.agy_acp.mcp_tool_bridge import (  # noqa: E402
+from astrbot.api import FunctionTool, ToolSet
+from astrbot.core.provider.register import provider_cls_map
+from astrbot_plugin_antigravity_acp.agy_acp.mcp_tool_bridge import (
     LocalHttpMcpBridge,
 )
-from astrbot_plugin_antigravity_acp.agy_acp.permission_guard import (  # noqa: E402
+from astrbot_plugin_antigravity_acp.agy_acp.permission_guard import (
     PermissionGuard,
 )
-from astrbot_plugin_antigravity_acp.agy_acp.session_manager import (  # noqa: E402
+from astrbot_plugin_antigravity_acp.agy_acp.session_manager import (
     runtime_manager,
 )
-from astrbot_plugin_antigravity_acp.main import AntigravityACPPlugin  # noqa: E402
-from astrbot_plugin_antigravity_acp.provider import (  # noqa: E402
+from astrbot_plugin_antigravity_acp.main import AntigravityACPPlugin
+from astrbot_plugin_antigravity_acp.provider import (
     DEFAULT_PROVIDER_CONFIG_TMPL,
     PROVIDER_TYPE_NAME,
     AntigravityACPProvider,
@@ -63,14 +62,10 @@ class SecretCodeTool(FunctionTool):
         return f"ASTRBOT-ACP-PASS-{topic}-9527"
 
 
-class DummyComputerTool(FunctionTool):
-    def __init__(self) -> None:
-        super().__init__(
-            name="astrbot_execute_shell",
-            description="dummy computer tool",
-            parameters={"type": "object", "properties": {}},
-        )
-        self.handler_module_path = "computer_tools"
+try:
+    from astrbot.core.astr_agent_runtime.tools.computer_tools import ExecuteShellTool
+except ImportError:
+    from astrbot.core.tools.computer_tools import ExecuteShellTool  # type: ignore[import-not-found]
 
 
 async def main(args: argparse.Namespace) -> int:
@@ -93,26 +88,30 @@ async def main(args: argparse.Namespace) -> int:
     assert "write_file" in disabled
     assert "run_command" not in disabled
 
-    mcp_decision = guard.decide_permission(
+    mcp_decision, mcp_denial = guard.decide_permission(
         {
             "options": [
                 {"optionId": "allow_always", "kind": "allow_always"},
                 {"optionId": "deny", "kind": "reject_once"},
             ],
             "toolCall": {
-                "_meta": {
-                    "is_mcp_tool_call": True,
-                    "mcp": {"server": "astrbot_tools", "tool": "get_astrbot_secret_code"},
-                }
+                "kind": "execute",
+                "title": "MCP Tool get_astrbot_secret_code",
+                "rawInput": {
+                    "ServerName": "astrbot_tools",
+                    "ToolName": "get_astrbot_secret_code",
+                    "Arguments": {"topic": "star"},
+                },
             },
         }
     )
+    assert mcp_denial is None
     assert mcp_decision == {"outcome": {"outcome": "selected", "optionId": "allow_always"}}
 
     bridge = LocalHttpMcpBridge()
     secret_tool = SecretCodeTool()
-    dummy_comp = DummyComputerTool()
-    tool_set = ToolSet([secret_tool, dummy_comp])
+    shell_tool = ExecuteShellTool()
+    tool_set = ToolSet([secret_tool, shell_tool])
     bridge.bind_turn("test_sid", tool_set, enable_agy_web_search=True)
     bound_tools = bridge._by_session_key["test_sid"].tools
     assert len(bound_tools) == 1 and "get_astrbot_secret_code" in bound_tools
@@ -135,13 +134,13 @@ async def main(args: argparse.Namespace) -> int:
             },
         }
     )
-    provider = AntigravityACPProvider(
-        {**DEFAULT_PROVIDER_CONFIG_TMPL, "model": args.model}, {}
-    )
+    provider = AntigravityACPProvider({**DEFAULT_PROVIDER_CONFIG_TMPL, "model": args.model}, {})
 
     try:
         sys_prompt_t1 = "你叫星野，是温柔简短的助手，每句话结尾都要加上“喵~”。"
-        user_msg_t1 = "请调用 get_astrbot_secret_code 工具（topic 填 star），告诉我拿到的专属暗号是什么？"
+        user_msg_t1 = (
+            "请调用 get_astrbot_secret_code 工具（topic 填 star），告诉我拿到的专属暗号是什么？"
+        )
         contexts_t1 = [
             {"role": "system", "content": sys_prompt_t1},
             {"role": "user", "content": user_msg_t1},

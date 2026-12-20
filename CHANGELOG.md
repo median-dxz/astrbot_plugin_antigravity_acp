@@ -2,6 +2,23 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/) 规范记录重要变更。
 
+## [0.2.2] - 2026-12-20
+
+### 修复
+
+- **修复 AGY 1.6.1 本地 MCP 工具调用被误判为 Shell 命令的问题**：适配 AGY 1.6.1 实际权限请求结构（`kind == "execute"` + `rawInput.ServerName` / `ToolName` / `Arguments`）及带 8 位十六进制后缀的服务器名称（如 `astrbot_tools_efbc66ac`），不再误拒 Tavily 网页读取、定时任务、知识库与第三方 `@llm_tool` 调用。
+- **修复权限拒绝后静默空回复与会话污染**：记录单轮权限拒绝结果；当模型未产生有效正文且非用户主动取消时，向用户返回脱敏后的明确权限提示（`LLMResponse(role="err")`），并失效清理当前 ACP 会话（含已复用会话），防止脏轮次导致下一轮历史失同步。
+- **修复 AstrBot 4.30+ MCP 工具执行兼容性**：新增双版本导入解析，兼容 AstrBot 4.30+ 迁移后的 `astrbot.core.astr_agent_runtime.tool_executor.FunctionToolExecutor` 与 `astrbot.api.agents`，同时保持对 4.29.x 的向后兼容。
+- **修复 MCP 桥接工具过滤边界与误杀问题**：
+  - 联网搜索去重改为按 13 个明确搜索工具名过滤（补齐 `web_search_firecrawl`），不再按模块前缀误过滤 `tavily_extract_web_page`、`firecrawl_extract_web_page`、`exa_get_contents`、`deepseek_fetch_web_page` 等 URL 正文提取工具；
+  - 过滤 AstrBot 4.30+ 强依赖私有 `_runtime` 的原生子代理工具（不误伤第三方同名工具）；
+  - 计算机/沙箱工具改用真实 `FunctionTool` 子类 `isinstance` 严格拦截（兼容 4.29 与 4.30+ 路径，真实 AstrBot 环境下路径缺失时 fail-closed 报错）。
+
+### 变更
+
+- **收紧权限守卫分类与选项回退逻辑**：明确结构化 Shell 命令键与 `kind == "execute"` 的分类优先级，移除缺乏协议证据的 `_meta.is_mcp_tool_call` 与标题命中 Web 分支，移除权限选项按位置猜测的回退（无匹配选项时返回 `cancelled`），并对权限拒绝日志与提示做脱敏处理。
+- **补充协议与架构文档**：新增 `docs/ACP_PROTOCOL_NOTES.md` 记录实测 AGY 协议行为，新增 `docs/ROADMAP.md` 规划自定义 Agent 替代失效 `disabledTools` 与双 Harness 双向能力协同方向，并同步更新 `_conf_schema.json` 与 `README.md` 配置说明。
+
 ## [0.2.1] - 2026-12-12
 
 ### 修复

@@ -26,8 +26,8 @@
 | **L2. 人格、记忆与动态上下文** | AstrBot（插件动静分离） | 静态人设（`Persona.prompt`、可选 `<identity_override>`）在 `session/new` 时通过 `_meta.antigravity.systemPrompt.append` 注入（绝不塞入大段历史）；每轮动态增量（当前时间、RAG 检索片段、记忆块等）经 `prompt_builder` 剥离后随当轮 `session/prompt` 传入。 |
 | **L3. 多轮状态与双端压缩协同** | 双端协同 | 正常递增对话复用或通过 `session/resume` 恢复同一 ACP 会话，依托 AGY 原生缓存与 `AutoCompact`；仅当检测到 `/clear`、删消息、分叉或 AstrBot 主动压缩导致失同步时，清理旧会话并通过临时会话压缩 + UTF-8 安全预检重建。 |
 | **L4. 内层推理与多步工具循环** | Antigravity ACP | 单轮 `session/prompt` 内部的 `Model → Tool → Model` 多步规划与调用由 ACP 原生驱动，直到 `stopReason == "end_turn"` 返回最终结果。 |
-| **L5. 通用环境内置工具** | Antigravity ACP | 按配置开放 AGY 原生网页搜索（`search_web` / `read_url_content`）以及受工作区限制的文件与终端工具；启用原生搜索时自动过滤 AstrBot 侧重复的内置搜索/计算机工具。 |
-| **L6. AstrBot `@llm_tool` 生态** | AstrBot 定义与执行（经 MCP 桥接） | 插件在同进程启动仅监听 `127.0.0.1` 的轻量 HTTP MCP 服务（`LocalHttpMcpBridge`），在 `session/new` 与 `session/resume` 时同步最新端口的 `mcpServers`。 |
+| **L5. 通用环境内置工具** | Antigravity ACP | 按配置开放 AGY 原生 Google 联网搜索（`search_web`）以及受工作区限制的文件与终端工具；启用原生搜索时仅按精确工具名去重 AstrBot 重复搜索工具，保留网页正文提取工具（如 `tavily_extract_web_page` 等）。 |
+| **L6. AstrBot `@llm_tool` 生态** | AstrBot 定义与执行（经 MCP 桥接） | 插件在同进程启动仅监听 `127.0.0.1` 的轻量 HTTP MCP 服务（`LocalHttpMcpBridge`），在 `session/new` 与 `session/resume` 时同步最新端口的 `mcpServers`，并按安全/运行时边界过滤计算机工具与 4.30+ 原生子代理工具。 |
 | **L7. 权限审批与安全沙箱** | 插件配置统一接管 | 由 `PermissionGuard` 结合 `_meta.antigravity.disabledTools` 静态裁剪与 `session/request_permission` 运行时动态审批，实施工作区边界和命令前缀白名单控制。 |
 | **L8. 多模态与流式输出** | 双端直通 | 输入侧转换文本与多模态内容块（严格执行 128 KB UTF-8 预算守卫）；输出侧将 `agent_thought_chunk` 与 `agent_message_chunk` 实时映射为流式 `LLMResponse`。 |
 
@@ -120,3 +120,20 @@ sequenceDiagram
   - 低于推荐版本（`< 1.5.20`）或缺少 `session/resume` / `session/close`：记录警告并在运行期自动降级为内存会话复用，不阻断正常对话。
 - **Profile 隔离与凭据边界**：使用插件专属 `--gemini-dir <插件数据目录>/profile`，不干涉用户日常 CLI 目录；OAuth 凭据全程由官方 CLI 托管。
 - **默认最小权限与安全清理**：默认关闭命令执行、文件只读限定工作区；临时任务（`is_ephemeral`）均每次独立建会并用完即关即删，清理文件时严格校验路径仅限插件 profile 目录内。
+
+### 6.1 能力编排边界与 MCP 桥接工具过滤
+
+使用 Antigravity ACP 时，**能力编排边界应优先由上游配置明确**，插件侧过滤仅作为最小兜底防线：
+
+- **上游配置建议**：建议在 AstrBot 侧关闭 **Computer Use** 与 **原生 Subagents**（避免上游在 `on_llm_request` 之前注入与 AGY Harness 冲突或冗余的系统指令），仅开启真正需要经 MCP 桥接的业务能力（如定时任务、知识库、URL 网页正文提取工具及第三方 `@llm_tool` 插件）。
+- **插件兜底过滤策略**（`agy_acp/mcp_tool_bridge.py` 中 `should_expose_astrbot_tool()` 按误判代价分类处理）：
+  1. **计算机/沙箱工具（安全边界）**：导入 AstrBot 的 `computer_tools`（兼容 4.30+ `astr_agent_runtime.tools.computer_tools` 与 4.29 `core.tools.computer_tools`）并筛选真实 `FunctionTool` 子类做 `isinstance` 拦截，防止绕过插件自身的文件与 Shell 权限治理；在真实 AstrBot 环境下若两处模块均无法导入则直接报错（fail-closed），绝不静默放行。
+  2. **AstrBot 4.30+ 原生子代理工具（运行时边界）**：这 6 个工具强依赖宿主私有 `AstrAgentContext._runtime`，经 Provider MCP 桥接调用必抛 `ValueError`，按其固定 `handler_module_path` 精确过滤，不误伤第三方同名工具（如 `send_message`）。
+  3. **联网搜索去重（体验边界）**：开启 `enable_agy_web_search` 时仅按明确的 13 个内置搜索工具名过滤，不再按模块一刀切，从而稳定保留 `tavily_extract_web_page`、`firecrawl_extract_web_page`、`exa_get_contents`、`deepseek_fetch_web_page` 等网页正文提取工具。
+
+---
+
+## 7. 相关文档
+
+- [ACP_PROTOCOL_NOTES.md](ACP_PROTOCOL_NOTES.md)：经过真实 `agy acp` 抓包与复现验证的协议细节及兼容边界记录。
+- [OBSERVABILITY.md](OBSERVABILITY.md)：日志分级、脱敏边界与耗时排查说明。

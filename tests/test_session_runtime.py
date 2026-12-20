@@ -10,33 +10,26 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _stubs import build_provider_stubs, ensure_astrbot_api
 
-class _NoopLogger:
-    def _noop(self, *args: object, **kwargs: object) -> None:
-        pass
+api = ensure_astrbot_api()
 
-    debug = info = warning = error = exception = _noop
-
-
-api = types.ModuleType("astrbot.api")
-api.logger = _NoopLogger()
-sys.modules["astrbot"] = types.ModuleType("astrbot")
-sys.modules["astrbot.api"] = api
-
-from agy_acp import prompt_builder  # noqa: E402
-from agy_acp import session_manager as module  # noqa: E402
-from agy_acp.acp_client import AcpClient, AcpError, AcpProcessExited  # noqa: E402
-from agy_acp.permission_guard import PermissionGuard  # noqa: E402
-from agy_acp.session_manager import (  # noqa: E402
+from agy_acp import prompt_builder
+from agy_acp import session_manager as module
+from agy_acp.acp_client import AcpClient, AcpError, AcpProcessExited
+from agy_acp.permission_guard import PermissionGuard
+from agy_acp.session_manager import (
     AcpAuthenticationRequiredError,
     AcpIncompatibleVersionError,
     AntigravitySessionManager,
 )
-from agy_acp.session_pool import SessionEntry, SessionPool, _MemoryKVStore, check_history_sync  # noqa: E402
+from agy_acp.session_pool import SessionEntry, SessionPool, _MemoryKVStore, check_history_sync
 
 
 def config(model: str = "gemini-3.8-flash", thinking: str = "low") -> dict:
@@ -46,6 +39,14 @@ def config(model: str = "gemini-3.8-flash", thinking: str = "low") -> dict:
             {"id": "thinking_level", "currentValue": thinking},
         ]
     }
+
+
+def _fake_client(**kwargs: Any) -> Any:
+    return types.SimpleNamespace(**kwargs)
+
+
+async def _noop_request(*_: Any) -> Any:
+    return None
 
 
 def entry(model: str = "gemini-3.8-flash", thinking: str = "high") -> SessionEntry:
@@ -106,13 +107,14 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                             thinking_effort=override,
                         )
                     ]
+                assert manager._apply_model_and_thinking.await_args is not None
                 args = manager._apply_model_and_thinking.await_args.args
                 self.assertEqual(args[2:], ("chosen-model", expected))
 
     async def test_login_check_uses_native_acp_rpc_and_detects_unauthenticated_state(self) -> None:
         manager = AntigravitySessionManager(self.data_root)
         manager.tier_info = {}
-        client = types.SimpleNamespace(
+        client = _fake_client(
             running=True,
             request=AsyncMock(
                 side_effect=AcpError("session/new", {"code": -32000, "message": "Sign in required"})
@@ -160,36 +162,9 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_existing_provider_and_reloaded_plugin_share_one_runtime(self) -> None:
         """Verify hot-reload resolves retained Provider instances to the reloaded runtime."""
 
-        class ProviderBase:
-            def __init__(self, provider_config, provider_settings):
-                self.provider_config = provider_config
-
-            def set_model(self, model):
-                self.model = model
-
-            def get_model(self):
-                return self.model
-
-            def _ensure_message_to_dicts(self, contexts):
-                return contexts or []
-
         class StarBase:
             def __init__(self, context):
                 self.context = context
-
-        class Response(types.SimpleNamespace):
-            def __init__(self, **kwargs):
-                super().__init__(
-                    **(
-                        {
-                            "is_chunk": False,
-                            "completion_text": "",
-                            "reasoning_content": None,
-                            "usage": None,
-                        }
-                        | kwargs
-                    )
-                )
 
         def identity(*args, **kwargs):
             return lambda value: value
@@ -201,25 +176,24 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
             return decorate
 
-        star_tools = types.SimpleNamespace(
-            get_data_dir=staticmethod(
-                lambda plugin_name="astrbot_plugin_antigravity_acp": self.data_root
-            )
-        )
-        stubs = {}
-        for name, attrs in {
-            "astrbot.api": {
-                "logger": api.logger,
-                "AstrBotConfig": dict,
-                "FunctionTool": object,
-                "ToolSet": object,
-            },
-            "astrbot.api.star": {
+        stubs = build_provider_stubs(api.logger)
+        stubs["astrbot.api"].__dict__.update({"AstrBotConfig": dict, "FunctionTool": object})
+        setattr(stubs["astrbot.api.provider"], "ProviderRequest", object)  # noqa: B010
+        star_mod = types.ModuleType("astrbot.api.star")
+        star_mod.__dict__.update(
+            {
                 "Star": StarBase,
                 "Context": object,
-                "StarTools": star_tools,
-            },
-            "astrbot.api.event": {
+                "StarTools": types.SimpleNamespace(
+                    get_data_dir=staticmethod(
+                        lambda plugin_name="astrbot_plugin_antigravity_acp": self.data_root
+                    )
+                ),
+            }
+        )
+        event_mod = types.ModuleType("astrbot.api.event")
+        event_mod.__dict__.update(
+            {
                 "AstrMessageEvent": object,
                 "MessageEventResult": object,
                 "filter": types.SimpleNamespace(
@@ -228,30 +202,10 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     permission_type=identity,
                     PermissionType=types.SimpleNamespace(ADMIN="admin"),
                 ),
-            },
-            "astrbot.api.provider": {
-                "ProviderRequest": object,
-                "LLMResponse": Response,
-                "Provider": ProviderBase,
-                "ProviderType": types.SimpleNamespace(CHAT_COMPLETION="chat_completion"),
-            },
-            "astrbot.core.agent.message": {"ContentPart": object, "Message": object},
-            "astrbot.core.platform.astr_message_event": {
-                "current_message_event": types.SimpleNamespace(get=lambda: None)
-            },
-            "astrbot.core.provider.entities": {
-                "TokenUsage": object,
-                "ToolCallsResult": object,
-            },
-            "astrbot.core.provider.register": {
-                "provider_cls_map": {},
-                "provider_registry": [],
-                "register_provider_adapter": identity,
-            },
-        }.items():
-            stub = types.ModuleType(name)
-            stub.__dict__.update(attrs)
-            stubs[name] = stub
+            }
+        )
+        stubs["astrbot.api.star"] = star_mod
+        stubs["astrbot.api.event"] = event_mod
 
         package = types.ModuleType("_acp_reload_test")
         package.__path__ = [str(Path(__file__).resolve().parents[1])]
@@ -327,11 +281,11 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(manager._client)
 
             # Late response to a cancelled request should not break the dispatcher
-            dispatcher_client = AcpClient(lambda *_: None, lambda *_: None, lambda _: None)
+            dispatcher_client = AcpClient(lambda *_: None, _noop_request, lambda _: None)
             sent = []
 
-            async def send(msg):
-                sent.append(msg)
+            async def send(message: dict[str, Any]) -> None:
+                sent.append(message)
 
             dispatcher_client._send = send
             init_task = asyncio.create_task(dispatcher_client.request("initialize", {}))
@@ -372,7 +326,7 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         session = entry(model="old-model")
         await manager._apply_model_and_thinking(
-            types.SimpleNamespace(request=request), session, "gemini-3.8-flash", "low"
+            _fake_client(request=request), session, "gemini-3.8-flash", "low"
         )
         self.assertEqual(maximum, 1)
         self.assertEqual(state["thinking"], "low")
@@ -390,14 +344,14 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         session = entry(thinking="low")
         await manager._apply_model_and_thinking(
-            types.SimpleNamespace(request=request), session, "gemini-4-argon", "low"
+            _fake_client(request=request), session, "gemini-4-argon", "low"
         )
         self.assertEqual(calls, ["model", "thinking_level"])
         self.assertEqual(session.thinking_level, "low")
 
     async def test_ignored_thinking_value_is_not_cached_as_success(self) -> None:
         manager = AntigravitySessionManager(self.data_root)
-        client = types.SimpleNamespace(request=AsyncMock(return_value=config(thinking="high")))
+        client = _fake_client(request=AsyncMock(return_value=config(thinking="high")))
         session = entry()
         with self.assertRaises(RuntimeError):
             await manager._apply_model_and_thinking(client, session, "gemini-3.8-flash", "low")
@@ -405,7 +359,7 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_config_rpc_errors_propagate(self) -> None:
         manager = AntigravitySessionManager(self.data_root)
-        client = types.SimpleNamespace(
+        client = _fake_client(
             request=AsyncMock(
                 side_effect=AcpError(
                     "session/set_config_option", {"code": -32602, "message": "unsupported"}
@@ -423,8 +377,9 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             manager.guard.workspace_root = Path(directory)
             manager.guard.enable_astrbot_mcp_bridge = False
             manager.default_thinking_effort = "low"
-            client = types.SimpleNamespace(
-                running=True, request=AsyncMock(return_value={"sessionId": "sid-1", **config(thinking="high")})
+            client = _fake_client(
+                running=True,
+                request=AsyncMock(return_value={"sessionId": "sid-1", **config(thinking="high")}),
             )
             manager._client = client
             history = [{"role": "user", "content": "SECRET_HISTORY_SHOULD_NOT_IN_SYSPROMPT"}]
@@ -464,7 +419,7 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 return {"usage": {}, "stopReason": "end_turn"}
 
-            m1._client = types.SimpleNamespace(running=True, request=req1)
+            m1._client = _fake_client(running=True, request=req1)
             await m1.mcp_bridge.start()
             try:
                 out1 = [
@@ -516,7 +471,7 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 return {"usage": {}, "stopReason": "end_turn"}
 
-            m2._client = types.SimpleNamespace(running=True, request=req2)
+            m2._client = _fake_client(running=True, request=req2)
             await m2.mcp_bridge.start()
             try:
                 out2 = [
@@ -603,7 +558,7 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 return {"usage": {}, "stopReason": "end_turn"}
 
-            manager._client = types.SimpleNamespace(running=True, request=req)
+            manager._client = _fake_client(running=True, request=req)
             out = [
                 c
                 async for c in manager.stream_turn(
@@ -625,7 +580,9 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             ]
             self.assertEqual(out[0]["text"], "FRESH_OK")
             self.assertEqual(calls, ["session/resume", "session/new", "session/prompt"])
-            self.assertEqual(manager.pool.get("chat::conv").acp_session_id, "fresh-sid")
+            resumed = manager.pool.get("chat::conv")
+            assert resumed is not None
+            self.assertEqual(resumed.acp_session_id, "fresh-sid")
 
     def test_history_sync_detection_covers_clear_shorten_head_change_and_revert(self) -> None:
         h = [
@@ -703,7 +660,7 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 return {"usage": {}, "stopReason": "end_turn"}
 
-            manager._client = types.SimpleNamespace(running=True, request=req)
+            manager._client = _fake_client(running=True, request=req)
             # Unsafe path traversal ID must be rejected
             await manager._delete_acp_session("../../must_not_delete.txt")
             self.assertTrue(outside.exists())
@@ -768,9 +725,12 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 return {"usage": {}, "stopReason": "end_turn"}
 
-            manager._client = types.SimpleNamespace(running=True, request=req)
+            manager._client = _fake_client(running=True, request=req)
             big_history = [
-                {"role": "user" if i % 2 == 0 else "assistant", "content": f"MSG_{i}_" + ("中" * 1500)}
+                {
+                    "role": "user" if i % 2 == 0 else "assistant",
+                    "content": f"MSG_{i}_" + ("中" * 1500),
+                }
                 for i in range(16)
             ]
             contexts = [*big_history, {"role": "user", "content": "LATEST_QUESTION"}]
@@ -861,7 +821,7 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 return {"usage": {}, "stopReason": "end_turn"}
 
-            manager._client = types.SimpleNamespace(running=True, request=req)
+            manager._client = _fake_client(running=True, request=req)
             for idx in range(2):
                 out = [
                     c
@@ -905,9 +865,9 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch.object(module, "AcpClient", return_value=old_client),
                 patch.object(module.installer, "resolve_command", return_value=Path("agy")),
+                self.assertRaisesRegex(AcpIncompatibleVersionError, "agy update"),
             ):
-                with self.assertRaisesRegex(AcpIncompatibleVersionError, "agy update"):
-                    await manager.ensure_started()
+                await manager.ensure_started()
             self.assertFalse(manager.compatibility.compatible)
 
             # 2. Unsupported `acp` subcommand exit -> strict reject
@@ -915,15 +875,15 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 start=AsyncMock(),
                 close=AsyncMock(),
                 running=True,
-                stderr_tail=["Error: unknown command \"acp\" for \"agy\""],
+                stderr_tail=['Error: unknown command "acp" for "agy"'],
                 request=AsyncMock(side_effect=AcpProcessExited("exit 1")),
             )
             with (
                 patch.object(module, "AcpClient", return_value=no_acp_client),
                 patch.object(module.installer, "resolve_command", return_value=Path("agy")),
+                self.assertRaisesRegex(AcpIncompatibleVersionError, "不支持 `acp`"),
             ):
-                with self.assertRaisesRegex(AcpIncompatibleVersionError, "不支持 `acp`"):
-                    await manager.ensure_started()
+                await manager.ensure_started()
 
             # 3. Missing resume/close -> degraded compatible (runs without calling resume/close)
             degraded_client = types.SimpleNamespace(
@@ -1025,7 +985,7 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 timeline.append(f"prompt_end:{sid}")
                 return {"usage": {}, "stopReason": "end_turn"}
 
-            manager._client = types.SimpleNamespace(running=True, request=req)
+            manager._client = _fake_client(running=True, request=req)
 
             async def run_turn(contexts, prompt):
                 return [
@@ -1059,7 +1019,9 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 timeline.index("close:active-sid-1"),
             )
 
-    async def test_failed_first_turn_discards_uncommitted_session_and_preserves_history(self) -> None:
+    async def test_failed_first_turn_discards_uncommitted_session_and_preserves_history(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manager = AntigravitySessionManager(root)
@@ -1081,7 +1043,9 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 if method == "session/set_config_option":
                     attempt += 1
                     if attempt == 1:
-                        raise AcpError("session/set_config_option", {"code": -32603, "message": "boom"})
+                        raise AcpError(
+                            "session/set_config_option", {"code": -32603, "message": "boom"}
+                        )
                     return config("gemini-3.8-flash", params["value"])
                 if method == "session/close":
                     closed.append(params["sessionId"])
@@ -1099,7 +1063,7 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 return {"usage": {}, "stopReason": "end_turn"}
 
-            manager._client = types.SimpleNamespace(running=True, request=req)
+            manager._client = _fake_client(running=True, request=req)
             contexts = [
                 {"role": "user", "content": "PRIOR_HISTORY_MUST_SURVIVE"},
                 {"role": "assistant", "content": "PRIOR_REPLY"},
@@ -1141,13 +1105,15 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(out[0]["text"], "RECOVERED")
             self.assertEqual(created, ["sid-init-1", "sid-init-2"])
             self.assertIn("PRIOR_HISTORY_MUST_SURVIVE", prompts[0])
-            self.assertEqual(manager.pool.get("chat::conv").acp_session_id, "sid-init-2")
+            recovered = manager.pool.get("chat::conv")
+            assert recovered is not None
+            self.assertEqual(recovered.acp_session_id, "sid-init-2")
 
     async def test_unauthenticated_session_creation_fails_fast_without_auto_auth(self) -> None:
         """session/new returning code -32000 must fail fast without triggering authenticate."""
         manager = AntigravitySessionManager(self.data_root)
         manager.guard.workspace_root = self.data_root
-        client = types.SimpleNamespace(
+        client = _fake_client(
             running=True,
             request=AsyncMock(
                 side_effect=AcpError("session/new", {"code": -32000, "message": "auth required"})
@@ -1195,7 +1161,7 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             )
             return {"usage": {}, "stopReason": "end_turn"}
 
-        manager._client = types.SimpleNamespace(running=True, request=request)
+        manager._client = _fake_client(running=True, request=request)
         chunks = [
             chunk
             async for chunk in manager.stream_turn(

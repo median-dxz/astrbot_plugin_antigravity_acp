@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import importlib
 import inspect
 import json
 import time
@@ -16,14 +17,20 @@ from astrbot.api import logger
 
 PERF_CONTEXT = web.RequestKey("acp_perf_context", dict)
 
-COMPUTER_TOOL_MODULE_PREFIX = "astrbot.core.tools.computer_tools"
-WEB_SEARCH_TOOL_MODULE_PREFIX = "astrbot.core.tools.web_search_tools"
+_COMPUTER_TOOL_MODULES = (
+    "astrbot.core.astr_agent_runtime.tools.computer_tools",
+    "astrbot.core.tools.computer_tools",
+)
+_computer_tool_classes_cache: tuple[type, ...] | None = None
+
+SUBAGENT_TOOL_ORIGIN = "astrbot.core.astr_agent_runtime.main_agent.subagent"
 WEB_SEARCH_TOOL_NAMES = frozenset(
     {
         "web_search_baidu",
         "web_search_tavily",
         "web_search_bocha",
         "web_search_brave",
+        "web_search_firecrawl",
         "web_search_exa",
         "web_search_anysearch",
         "web_search_deepseek",
@@ -36,21 +43,77 @@ WEB_SEARCH_TOOL_NAMES = frozenset(
 )
 
 
+def _get_astrbot_computer_tool_classes() -> tuple[type, ...]:
+    """Load AstrBot computer tool classes; fail closed if AstrBot core exists but module paths moved."""
+    global _computer_tool_classes_cache
+    if _computer_tool_classes_cache is not None:
+        return _computer_tool_classes_cache
+
+    try:
+        from astrbot.core.agent.tool import FunctionTool
+    except ImportError:
+        return ()
+
+    mod = None
+    for module_name in _COMPUTER_TOOL_MODULES:
+        try:
+            mod = importlib.import_module(module_name)
+            break
+        except ImportError:
+            continue
+
+    if mod is None:
+        raise RuntimeError(
+            "Unable to import AstrBot computer_tools for MCP bridge filtering; "
+            "refusing to expose tools without computer-tool isolation."
+        )
+
+    classes = tuple(
+        obj
+        for name in getattr(mod, "__all__", ())
+        if isinstance((obj := getattr(mod, name, None)), type) and issubclass(obj, FunctionTool)
+    )
+    if not classes:
+        raise RuntimeError(
+            f"No FunctionTool subclasses found in {mod.__name__}; "
+            "refusing to expose tools without computer-tool isolation."
+        )
+
+    _computer_tool_classes_cache = classes
+    return classes
+
+
+def _resolve_astrbot_tool_runtime() -> tuple[Any, Any, Any]:
+    """Import AstrBot tool executor and agent context across 4.30+ and 4.29.x."""
+    try:
+        from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
+    except ImportError:
+        from astrbot.core.astr_agent_tool_exec import (  # type: ignore[import-not-found]
+            FunctionToolExecutor,
+        )
+    try:
+        from astrbot.api.agents import AgentContextWrapper, AstrAgentContext
+    except ImportError:
+        from astrbot.core.astr_agent_context import (  # type: ignore[import-not-found]
+            AgentContextWrapper,
+            AstrAgentContext,
+        )
+    return AgentContextWrapper, AstrAgentContext, FunctionToolExecutor
+
+
 def should_expose_astrbot_tool(tool: Any, *, enable_agy_web_search: bool = True) -> bool:
     """Return True if an AstrBot FunctionTool should be exposed to Antigravity ACP."""
     if not getattr(tool, "active", True):
         return False
-    mod = type(tool).__module__
-    origin = getattr(tool, "handler_module_path", "") or ""
-    if mod.startswith(COMPUTER_TOOL_MODULE_PREFIX) or origin == "computer_tools":
+    # Security boundary: block AstrBot computer/sandbox tools so plugin file/shell policy cannot be bypassed.
+    computer_tool_classes = _get_astrbot_computer_tool_classes()
+    if computer_tool_classes and isinstance(tool, computer_tool_classes):
         return False
-    if enable_agy_web_search and (
-        mod.startswith(WEB_SEARCH_TOOL_MODULE_PREFIX)
-        or origin == "web_search_tools"
-        or getattr(tool, "name", "") in WEB_SEARCH_TOOL_NAMES
-    ):
+    # Runtime boundary: AstrBot 4.30+ native subagent tools require private `_runtime` unavailable to Providers.
+    if getattr(tool, "handler_module_path", None) == SUBAGENT_TOOL_ORIGIN:
         return False
-    return True
+    # Deduplication: suppress duplicate search tools while keeping URL extraction tools.
+    return not (enable_agy_web_search and getattr(tool, "name", "") in WEB_SEARCH_TOOL_NAMES)
 
 
 @dataclass
@@ -79,6 +142,7 @@ class LocalHttpMcpBridge:
     async def start(self) -> int:
         if self._runner is not None and self._port > 0:
             return self._port
+
         @web.middleware
         async def trace_request(request: web.Request, handler: Any) -> web.StreamResponse:
             started = time.perf_counter()
@@ -91,8 +155,11 @@ class LocalHttpMcpBridge:
                 perf = request.get(PERF_CONTEXT, {})
                 logger.debug(
                     "[ACP] mcp_end method=%s rpc=%s sid=%s status=%s elapsed_ms=%.1f",
-                    perf.get("method", request.method), perf.get("rpc", "-"),
-                    perf.get("sid", "-"), status, (time.perf_counter() - started) * 1000,
+                    perf.get("method", request.method),
+                    perf.get("rpc", "-"),
+                    perf.get("sid", "-"),
+                    status,
+                    (time.perf_counter() - started) * 1000,
                 )
 
         app = web.Application(middlewares=[trace_request])
@@ -158,7 +225,8 @@ class LocalHttpMcpBridge:
         sid = request.query.get("sid")
         if sid and sid in self._by_session_key:
             return self._by_session_key[sid]
-        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        raw_meta = params.get("_meta")
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
         acp_sid = meta.get("antigravity.google/conversation_id")
         if isinstance(acp_sid, str) and acp_sid in self._by_acp_session:
             return self._by_acp_session[acp_sid]
@@ -169,18 +237,23 @@ class LocalHttpMcpBridge:
             return web.Response(status=405)
         try:
             msg = await request.json()
-        except Exception:
+        except (ValueError, UnicodeDecodeError):
             return web.Response(status=400)
 
         method = msg.get("method")
         params: dict[str, Any] = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         ctx = self._resolve_ctx(request, params)
-        perf = {"method": method, "rpc": msg.get("id", "-"),
-                "sid": ctx.acp_session_id if ctx is not None else "-"}
+        perf = {
+            "method": method,
+            "rpc": msg.get("id", "-"),
+            "sid": ctx.acp_session_id if ctx is not None else "-",
+        }
         request[PERF_CONTEXT] = perf
         logger.debug(
             "[ACP] mcp_start method=%s rpc=%s sid=%s tools=%d",
-            method, perf["rpc"], perf["sid"],
+            method,
+            perf["rpc"],
+            perf["sid"],
             len(ctx.tools) if ctx is not None else 0,
         )
         if "id" not in msg:
@@ -226,7 +299,8 @@ class LocalHttpMcpBridge:
         if method == "tools/call":
             ctx = self._resolve_ctx(request, params)
             tool_name = str(params.get("name") or "")
-            tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            raw_args = params.get("arguments")
+            tool_args = raw_args if isinstance(raw_args, dict) else {}
             result = await self._execute_tool(ctx, tool_name, tool_args)
             return web.json_response({"jsonrpc": "2.0", "id": msg_id, "result": result})
 
@@ -253,8 +327,9 @@ class LocalHttpMcpBridge:
         logger.info("MCP bridge executing AstrBot tool: %s", tool_name)
         try:
             if ctx.event is not None and ctx.star_context is not None:
-                from astrbot.core.astr_agent_context import AgentContextWrapper, AstrAgentContext
-                from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+                AgentContextWrapper, AstrAgentContext, FunctionToolExecutor = (
+                    _resolve_astrbot_tool_runtime()
+                )
 
                 run_ctx = AgentContextWrapper(
                     context=AstrAgentContext(context=ctx.star_context, event=ctx.event)
@@ -296,7 +371,7 @@ class LocalHttpMcpBridge:
                 "content": [{"type": "text", "text": "" if out is None else str(out)}],
                 "isError": False,
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.exception("Error executing AstrBot tool %s via MCP bridge", tool_name)
             return {
                 "content": [{"type": "text", "text": f"Tool execution error: {exc}"}],

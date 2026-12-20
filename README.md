@@ -22,7 +22,7 @@
 
 - **🪶 极简零侵入接入**：纯 Python 标准 AstrBot 插件，不修改 AstrBot Core / Desktop 源码；注册为自定义 `Provider`（`Antigravity ACP` / `Google Antigravity (ACP)`）并保持 `runner_type = "local"`，完整保留 AstrBot 原生 Persona 人格、会话持久化与插件钩子。
 - **🔌 直连官方 `agy acp` 协议**：直接复用本机已安装的 Google Antigravity CLI，通过标准 ACP（JSON-RPC 2.0 over stdio）接入个人订阅模型，无需外部中转服务、不托管或复制登录凭据。
-- **🔗 轻量进程内 HTTP MCP 桥**：在插件同进程启动仅监听 `127.0.0.1` 的微型 HTTP MCP 端点，无缝把 AstrBot `@llm_tool` 生态工具暴露给 Antigravity 内循环调用，同时自动过滤重复的内置搜索/计算机工具。
+- **🔗 轻量进程内 HTTP MCP 桥**：在插件同进程启动仅监听 `127.0.0.1` 的微型 HTTP MCP 端点，无缝把 AstrBot 定时任务、知识库与第三方 `@llm_tool` 生态工具暴露给 Antigravity 内循环调用；同时自动隔离冲突/不兼容的 Astrbot 侧工具。
 - **⚡ 会话持久复用与长上下文保护**：通过 AstrBot 标准键值存储持久化会话映射，重启或重载后借助 ACP `session/resume` 续接对话；自动检测历史清空、删改或压缩等失同步场景并重建会话，超长历史自动摘要并按字节预算安全截断，兼顾响应速度与上下文完整性。
 - **🔒 独立 Profile 与最小权限沙箱**：自动使用插件独立 `--gemini-dir` 目录，不干扰日常 CLI 配置；默认关闭命令执行、文件只读限定工作区，所有权限均可在 AstrBot WebUI 中直观开关。
 
@@ -90,12 +90,19 @@ AstrBot (外层)                          Antigravity ACP (内层)
 
 在 AstrBot WebUI「插件配置」中可视化调整（完整字段见 [`_conf_schema.json`](_conf_schema.json)）：
 
-| 配置分组 | 关键项 | 默认值 / 说明 |
+| 配置项 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| **模型与推理**<br/>`model_settings` | `default_thinking_effort`<br/>`stream_thoughts` | 默认思考深度 `high`（`low`/`medium`/`high`/`max`）<br/>是否流式转发思考过程（默认 `false`） |
-| **工具与沙箱**<br/>`harness_permissions` | `enable_agy_web_search`<br/>`enable_astrbot_mcp_bridge`<br/>`workspace_root`<br/>`file_access_policy`<br/>`shell_execution_policy` | 开启 AGY 原生搜索（默认 `true`）<br/>开启本地 MCP 桥（默认 `true`）<br/>沙箱工作区根目录（留空默认使用插件数据目录下的 `workspace`）<br/>默认 `readonly_workspace`<br/>默认 `disabled`（支持 `allowlist_only` 白名单） |
-| **人格与会话**<br/>`persona_and_session` | `suppress_coding_persona` | 注入 `<identity_override>` 优先遵循 AstrBot 人格（默认 `true`） |
-| **进程与网络**<br/>`runtime_and_proxy` | `command` / `args`<br/>`proxy_url` | 默认 `agy` + `["acp"]`（自动附加独立 profile）<br/>可选 HTTP 代理（默认留空禁用，可按需填写如 `http://127.0.0.1:7890`） |
+| `model_settings.default_thinking_effort` | `high` | 默认思考深度（`low` / `medium` / `high` / `max`） |
+| `model_settings.stream_thoughts` | `false` | 是否在回复中流式转发思考过程 |
+| `harness_permissions.enable_agy_web_search` | `true` | 开启 AGY 原生搜索 `search_web`（隐藏重复的搜索工具，保留网页正文提取工具） |
+| `harness_permissions.enable_astrbot_mcp_bridge` | `true` | 开启本地 MCP 桥；建议在 AstrBot 侧关闭 Computer Use 与原生 Subagents 以避免冲突 |
+| `harness_permissions.workspace_root` | `""` | 沙箱工作区根目录（留空默认使用插件数据目录下的 `workspace`） |
+| `harness_permissions.file_access_policy` | `readonly_workspace` | 本地文件访问策略（`disabled` / `readonly_workspace` / `readwrite_workspace` / `unrestricted`） |
+| `harness_permissions.shell_execution_policy` | `disabled` | 终端命令执行策略（`disabled` / `allowlist_only` / `workspace_unrestricted`） |
+| `harness_permissions.enable_subagents` | `false` | 是否允许 AGY 派生原生子代理 |
+| `persona_and_session.suppress_coding_persona` | `true` | 注入 `<identity_override>` 优先遵循 AstrBot 人格 |
+| `runtime_and_proxy.command` / `args` | `agy` / `["acp"]` | CLI 启动命令与参数（自动附加独立 profile 目录） |
+| `runtime_and_proxy.proxy_url` | `""` | 可选 HTTP 代理（默认留空禁用，如 `http://127.0.0.1:7890`） |
 
 ## 🧪 测试验证
 
@@ -114,6 +121,7 @@ ASTRBOT_APP_ROOT=/path/to/AstrBot/backend/app python -u tests/manual_plugin_inte
 
 - [架构设计说明](docs/ARCHITECTURE.md)：自定义 Provider 接入、双 Harness 职责边界与端到端交互时序。
 - [日志与可观测性说明](docs/OBSERVABILITY.md)：日志分级、脱敏边界、耗时指标与常见问题排查。
+- [路线图](docs/ROADMAP.md)：未来演进规划。
 - [更新日志](CHANGELOG.md)：各版本功能变更、规范适配与兼容性记录。
 
 ## 🛡️ 合规与免责声明

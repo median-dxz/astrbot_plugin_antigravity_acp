@@ -22,13 +22,14 @@
     "type": "object",
     "items": {
       "enable_agy_web_search": {
-        "description": "启用 AGY 原生 Google 联网搜索与网页读取 (search_web / read_url_content)",
+        "description": "启用 AGY 原生 Google 联网搜索 (search_web)",
+        "hint": "开启后会自动隐藏 AstrBot 同类重复的内置搜索工具，但会保留网页正文提取工具（如 tavily_extract_web_page、web_fetch 等）",
         "type": "bool",
         "default": true
       },
       "enable_astrbot_mcp_bridge": {
         "description": "启用本地 MCP 桥",
-        "hint": "允许 AGY 调用 AstrBot 的定时任务、知识库与第三方 @llm_tool 插件",
+        "hint": "允许 AGY 调用 AstrBot 侧的定时任务、知识库等原生能力，支持第三方 @llm_tool 插件。建议关闭 AstrBot 的 Computer Use 与原生 Subagents， 由 AGY 统一接管",
         "type": "bool",
         "default": true
       },
@@ -63,6 +64,7 @@
       },
       "enable_subagents": {
         "description": "允许 AGY 派生子代理 (invoke_subagent / research / image-generator)",
+        "hint": "v4.30+ 上的 AstrBot 的原生子代理工具不受支持",
         "type": "bool",
         "default": false
       }

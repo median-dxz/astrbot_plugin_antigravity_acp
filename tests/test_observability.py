@@ -3,48 +3,48 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
+from typing import Any, cast
+from unittest.mock import patch
 
 from aiohttp import ClientSession
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _stubs import CaptureLogger, ensure_astrbot_api
+
+ensure_astrbot_api()
+
+from agy_acp import acp_client as acp_client_mod
+from agy_acp import mcp_tool_bridge as mcp_tool_bridge_mod
+from agy_acp import prompt_builder as prompt_builder_mod
+from agy_acp import session_manager as session_manager_mod
+from agy_acp.acp_client import AcpClient, AcpError
+from agy_acp.mcp_tool_bridge import LocalHttpMcpBridge
+from agy_acp.prompt_builder import _adapt_astrbot_safety_prompt
+from agy_acp.session_manager import AcpExecutionError, AntigravitySessionManager
 
 
-class _CaptureLogger:
-    def __init__(self) -> None:
-        self.buffer = io.StringIO()
-
-    def _write(self, msg: object, *args: object, **kwargs: object) -> None:
-        text = str(msg) % args if args else str(msg)
-        self.buffer.write(text + "\n")
-
-    debug = info = warning = error = exception = _write
-
-
-_capture_logger = _CaptureLogger()
-api = types.ModuleType("astrbot.api")
-api.logger = _capture_logger
-sys.modules["astrbot"] = types.ModuleType("astrbot")
-sys.modules["astrbot.api"] = api
-
-from agy_acp.acp_client import AcpClient, AcpError  # noqa: E402
-from agy_acp.mcp_tool_bridge import LocalHttpMcpBridge  # noqa: E402
-from agy_acp.prompt_builder import _adapt_astrbot_safety_prompt  # noqa: E402
-from agy_acp.session_manager import AcpExecutionError, AntigravitySessionManager  # noqa: E402
+async def _noop_request(*_: Any) -> Any:
+    return None
 
 
 class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        self.output = io.StringIO()
-        _capture_logger.buffer = self.output
+        capture = CaptureLogger()
+        self.output = capture.buffer
+        for mod in (acp_client_mod, mcp_tool_bridge_mod, prompt_builder_mod, session_manager_mod):
+            patcher = patch.object(mod, "logger", capture)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     async def test_rpc_errors_propagate_and_clear_pending_state(self) -> None:
-        client = AcpClient(lambda *_: None, lambda *_: None, lambda _: None)
+        client = AcpClient(lambda *_: None, _noop_request, lambda _: None)
 
         async def send(message):
             client._dispatch({"id": message["id"], "error": {"code": -32603, "message": "test"}})
@@ -62,7 +62,7 @@ class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
             manager.guard.enable_astrbot_mcp_bridge = False
             manager.default_thinking_effort = "low"
             client = AcpClient(manager._on_notification, manager._on_request, lambda _: None)
-            client._proc = types.SimpleNamespace(returncode=None, pid=12345)
+            client._proc = cast(Any, types.SimpleNamespace(returncode=None, pid=12345))
             manager._client = client
             log_path = Path(directory) / "profile/antigravity-cli/log/acp-server-test-12345.log"
             log_path.parent.mkdir(parents=True)
@@ -122,7 +122,7 @@ class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("ACP turn completed", self.output.getvalue())
 
     async def test_server_traceback_logs_locations_without_source_or_credentials(self) -> None:
-        client = AcpClient(lambda *_: None, lambda *_: None, lambda _: None)
+        client = AcpClient(lambda *_: None, _noop_request, lambda _: None)
         reader = asyncio.StreamReader()
         reader.feed_data(
             b"Traceback (most recent call last):\n"
@@ -131,7 +131,7 @@ class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
             b"http.client.IncompleteRead: IncompleteRead(163840 bytes read)\n"
         )
         reader.feed_eof()
-        client._proc = types.SimpleNamespace(stderr=reader)
+        client._proc = cast(Any, types.SimpleNamespace(stderr=reader))
         await client._read_stderr()
         logs = self.output.getvalue()
         self.assertIn("server_frame file=http/client.py line=693 function=_safe_read", logs)
@@ -190,7 +190,9 @@ class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
             adapted,
         )
         self.assertIn("to list, check, write raw text", adapted)
-        self.assertIn("applied=['safe_mode_role_play', 'shell_session_poll']", self.output.getvalue())
+        self.assertIn(
+            "applied=['safe_mode_role_play', 'shell_session_poll']", self.output.getvalue()
+        )
         self.assertNotIn("未找到预期文本", self.output.getvalue())
 
         unmatched = (

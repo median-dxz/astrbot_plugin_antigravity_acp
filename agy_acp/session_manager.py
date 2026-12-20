@@ -20,7 +20,7 @@ from astrbot.api import logger
 from . import installer
 from .acp_client import AcpClient, AcpError, AcpProcessExited
 from .mcp_tool_bridge import LocalHttpMcpBridge
-from .permission_guard import PermissionGuard
+from .permission_guard import ASTRBOT_MCP_SERVER_NAME, PermissionDenial, PermissionGuard
 from .prompt_builder import (
     HISTORY_COMPRESS_THRESHOLD_BYTES,
     MAX_USER_MESSAGE_BYTES,
@@ -79,6 +79,10 @@ class AcpAuthenticationRequiredError(AcpError):
 
 class AcpExecutionError(RuntimeError):
     """The agent failed even though the ACP transport returned normally."""
+
+
+class AcpPermissionDeniedError(RuntimeError):
+    """The agent returned no reply after permission denial."""
 
 
 class AcpIncompatibleVersionError(RuntimeError):
@@ -257,6 +261,7 @@ class AntigravitySessionManager:
         self._start_lock = asyncio.Lock()
         self._stream_queues: dict[str, asyncio.Queue[dict[str, Any]]] = {}
         self._turn_diagnostics: dict[str, dict[str, Any]] = {}
+        self._turn_denials: dict[str, list[PermissionDenial]] = {}
         self._pending_delete_sids: set[str] = set()
 
         # Runtime metadata populated after initialize / authenticate / first session
@@ -368,7 +373,17 @@ class AntigravitySessionManager:
 
     async def _on_request(self, method: str, params: dict[str, Any]) -> Any:
         if method == "session/request_permission":
-            return self.guard.decide_permission(params)
+            response, denial = self.guard.decide_permission(params)
+            if denial is not None:
+                acp_sid = params.get("sessionId")
+                if isinstance(acp_sid, str) and acp_sid in self._turn_denials:
+                    self._turn_denials[acp_sid].append(denial)
+                logger.warning(
+                    "[ACP] permission_denied sid=%s tool=%s",
+                    acp_sid or "-",
+                    denial.tool,
+                )
+            return response
         raise NotImplementedError(f"Unsupported agent request: {method}")
 
     def _on_auth_url(self, url: str) -> None:
@@ -702,7 +717,7 @@ class AntigravitySessionManager:
         return [
             {
                 "type": "http",
-                "name": "astrbot_tools",
+                "name": ASTRBOT_MCP_SERVER_NAME,
                 "url": self.mcp_bridge.url_for(session_key),
                 "headers": [],
             }
@@ -1321,9 +1336,7 @@ class AntigravitySessionManager:
                 self.mcp_bridge.bind_acp_session(session_key, entry.acp_session_id)
 
             t_acquired = time.perf_counter()
-            uncommitted_new_entry = (not is_ephemeral) and (
-                session_source in {"created", "rebuilt"}
-            )
+            delete_session_on_exit = is_ephemeral or session_source in {"created", "rebuilt"}
             logger.debug(
                 "[ACP] acquired trace=%s sid=%s kind=%s source=%s acquire_ms=%.1f cached_model=%s cached_thinking=%s",
                 trace_id,
@@ -1383,11 +1396,14 @@ class AntigravitySessionManager:
                         "yield_first": {},
                         "counts": {},
                     }
+                    denials: list[PermissionDenial] = []
                     self._turn_diagnostics[entry.acp_session_id] = perf
+                    self._turn_denials[entry.acp_session_id] = denials
                     pending_message = ""
+                    has_reply_text = False
 
                     def translate_with_timing(update: dict[str, Any]) -> dict[str, Any] | None:
-                        nonlocal pending_message
+                        nonlocal pending_message, has_reply_text
                         chunk = self._translate_update(update)
                         if chunk is not None and chunk["type"] == "message":
                             candidate = pending_message + chunk["text"]
@@ -1403,6 +1419,8 @@ class AntigravitySessionManager:
                                 return None
                             pending_message = ""
                             chunk["text"] = candidate
+                            if candidate.strip():
+                                has_reply_text = True
                         if chunk is not None and chunk["type"] not in perf["yield_first"]:
                             now = time.perf_counter()
                             perf["yield_first"][chunk["type"]] = now
@@ -1470,7 +1488,29 @@ class AntigravitySessionManager:
                         if result.get("error") or result.get("stopReason") in {"error", "failed"}:
                             raise AcpExecutionError("AGY agent 返回执行失败状态。")
                         if pending_message:
+                            if pending_message.strip():
+                                has_reply_text = True
                             yield {"type": "message", "text": pending_message}
+
+                        is_cancelled = (
+                            (abort_signal is not None and abort_signal.is_set())
+                            or result.get("stopReason") == "cancelled"
+                        )
+                        if not is_cancelled and not has_reply_text and denials:
+                            if not is_ephemeral:
+                                self.pool.remove(session_key)
+                                await self.pool.delete_persisted(session_key)
+                            delete_session_on_exit = True
+                            reasons = "；".join(dict.fromkeys(d.reason for d in denials))
+                            logger.warning(
+                                "ACP turn ended empty after permission denial: trace=%s sid=%s denied=%d",
+                                trace_id,
+                                entry.acp_session_id,
+                                len(denials),
+                            )
+                            raise AcpPermissionDeniedError(
+                                f"工具权限被拒绝，模型未生成回复：{reasons}。"
+                            )
                         t_done = time.perf_counter()
                         entry.turn_count += 1
                         if not is_ephemeral:
@@ -1479,7 +1519,7 @@ class AntigravitySessionManager:
                                 entry.last_history_head_hash = history_head_hash(history)
                                 entry.last_history_tail_hash = history_tail_hash(history)
                             self.pool.put(entry)
-                            uncommitted_new_entry = False
+                            delete_session_on_exit = False
                             await self.pool.save_entry(entry)
 
                         logger.info(
@@ -1556,8 +1596,9 @@ class AntigravitySessionManager:
                             prompt_task.exception()
                         self._stream_queues.pop(entry.acp_session_id, None)
                         self._turn_diagnostics.pop(entry.acp_session_id, None)
+                        self._turn_denials.pop(entry.acp_session_id, None)
             finally:
-                if is_ephemeral or uncommitted_new_entry:
+                if delete_session_on_exit:
                     await self._delete_acp_session(entry.acp_session_id, trace_id=trace_id)
 
     def _translate_update(self, update: dict[str, Any]) -> dict[str, Any] | None:

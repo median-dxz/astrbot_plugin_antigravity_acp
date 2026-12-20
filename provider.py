@@ -22,7 +22,7 @@ from astrbot.core.provider.register import (
     register_provider_adapter,
 )
 
-from .agy_acp.session_manager import AcpIncompatibleVersionError, get_runtime_manager
+from .agy_acp.session_manager import get_runtime_manager
 
 PROVIDER_TYPE_NAME = "Antigravity ACP"
 PROVIDER_DEFAULT_ID = "antigravity-acp"
@@ -225,9 +225,16 @@ class AntigravityACPProvider(Provider):
                 elif ctype == "final":
                     final_usage = self._build_token_usage(chunk.get("usage"))
         except Exception as exc:
-            if isinstance(exc, AcpIncompatibleVersionError) or (
-                "AcpIncompatibleVersionError" in type(exc).__name__
-            ):
+            exc_name = type(exc).__name__
+            if exc_name == "AcpPermissionDeniedError":
+                logger.warning("Chat turn ended empty due to permission denial: %s", exc)
+                yield LLMResponse(
+                    role="err",
+                    completion_text=f"【Google Antigravity 权限提示】{exc}",
+                    is_chunk=False,
+                )
+                return
+            if exc_name == "AcpIncompatibleVersionError":
                 logger.warning("Chat request rejected: incompatible Antigravity CLI version: %s", exc)
                 yield LLMResponse(
                     role="err",
@@ -235,10 +242,9 @@ class AntigravityACPProvider(Provider):
                     is_chunk=False,
                 )
                 return
-            err_code = getattr(exc, "code", None)
             is_unauth = (
-                err_code == -32000
-                or "AcpAuthenticationRequiredError" in type(exc).__name__
+                getattr(exc, "code", None) == -32000
+                or exc_name == "AcpAuthenticationRequiredError"
                 or "未登录" in str(exc)
             )
             if is_unauth:

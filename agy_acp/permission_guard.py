@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from astrbot.api import logger
+
+ASTRBOT_MCP_SERVER_NAME = "astrbot_tools"
+_ASTRBOT_MCP_SERVER_RE = re.compile(rf"^{ASTRBOT_MCP_SERVER_NAME}(?:_[0-9a-fA-F]{{8}})?$")
+SHELL_COMMAND_KEYS = ("command", "CommandLine", "command_line", "commandLine")
 
 FILE_READ_TOOLS = (
     "view_file",
@@ -41,6 +47,12 @@ SUBAGENT_TOOLS = (
     "send_message",
     "browser_subagent",
 )
+
+
+@dataclass(frozen=True)
+class PermissionDenial:
+    tool: str
+    reason: str
 
 
 class PermissionGuard:
@@ -124,65 +136,100 @@ class PermissionGuard:
             for opt in options:
                 if opt.get("kind") == kind and opt.get("optionId"):
                     return {"outcome": {"outcome": "selected", "optionId": opt["optionId"]}}
-        if options:
-            fallback = options[0] if allow else options[-1]
-            return {"outcome": {"outcome": "selected", "optionId": fallback["optionId"]}}
         return {"outcome": {"outcome": "cancelled"}}
 
-    def decide_permission(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Handle `session/request_permission` from `agy_acp_server`."""
+    @staticmethod
+    def _extract_astrbot_mcp_tool(kind: str, raw_input: dict[str, Any]) -> str | None:
+        """Identify verified AGY 1.6.1 local AstrBot MCP tool calls (`ServerName`/`ToolName`/`Arguments`)."""
+        if kind != "execute":
+            return None
+        server = raw_input.get("ServerName")
+        tool = raw_input.get("ToolName")
+        args = raw_input.get("Arguments")
+        if (
+            isinstance(server, str)
+            and _ASTRBOT_MCP_SERVER_RE.fullmatch(server)
+            and isinstance(tool, str)
+            and tool.strip()
+            and isinstance(args, dict)
+        ):
+            return tool.strip()
+        return None
+
+    def decide_permission(
+        self, params: dict[str, Any]
+    ) -> tuple[dict[str, Any], PermissionDenial | None]:
+        """Handle `session/request_permission` and return `(acp_response, denial_or_none)`."""
         options: list[dict[str, Any]] = params.get("options") or []
         tool_call: dict[str, Any] = params.get("toolCall") or {}
+        denial = self._check_permission(tool_call)
+        return self._select_option(options, allow=denial is None), denial
+
+    def _check_permission(self, tool_call: dict[str, Any]) -> PermissionDenial | None:
         tool_call_id = str(tool_call.get("toolCallId") or "")
         kind = str(tool_call.get("kind") or "")
         title = str(tool_call.get("title") or "")
         raw_input: dict[str, Any] = (
             tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
         )
-        meta: dict[str, Any] = (
-            tool_call.get("_meta") if isinstance(tool_call.get("_meta"), dict) else {}
-        )
 
         # 1. Interactive question prompt -> select first option so headless chat does not hang
         if tool_call_id.startswith("interaction_"):
-            return self._select_option(options, allow=True)
+            return None
 
-        # 2. MCP tool call -> allow our local AstrBot MCP bridge automatically
-        if meta.get("is_mcp_tool_call"):
-            mcp_info = meta.get("mcp") if isinstance(meta.get("mcp"), dict) else {}
-            server_name = mcp_info.get("server", "")
-            if server_name == "astrbot_tools":
-                return self._select_option(options, allow=self.enable_astrbot_mcp_bridge)
-            return self._select_option(options, allow=True)
+        # 2. Explicit shell command fields always take precedence over MCP/title classification
+        if any(key in raw_input for key in SHELL_COMMAND_KEYS):
+            cmd = next((raw_input[k] for k in SHELL_COMMAND_KEYS if raw_input.get(k)), "")
+            denial = self._evaluate_shell(str(cmd), raw_input)
+            logger.info("Permission decision for shell: allow=%s", denial is None)
+            return denial
 
-        # 3. Web search / URL fetch
-        if kind in ("search", "fetch") or any(t in title for t in WEB_TOOLS):
-            return self._select_option(options, allow=self.enable_agy_web_search)
+        # 3. Local AstrBot MCP bridge tool call (verified AGY 1.6.1 execute/rawInput shape)
+        mcp_tool = self._extract_astrbot_mcp_tool(kind, raw_input)
+        if mcp_tool is not None:
+            logger.info(
+                "Permission decision for astrbot mcp [%s]: allow=%s",
+                mcp_tool,
+                self.enable_astrbot_mcp_bridge,
+            )
+            if self.enable_astrbot_mcp_bridge:
+                return None
+            return PermissionDenial(
+                tool=mcp_tool,
+                reason=f"AstrBot 工具 {mcp_tool} 的调用被拒绝",
+            )
 
-        # 4. Shell command execution
-        cmd = (
-            raw_input.get("command")
-            or raw_input.get("CommandLine")
-            or raw_input.get("command_line")
-            or raw_input.get("commandLine")
-        )
-        if kind == "execute" or cmd is not None or "run_command" in title:
-            allow = self._check_shell(str(cmd or ""), raw_input)
-            logger.info("Permission decision for shell [%s]: allow=%s", cmd, allow)
-            return self._select_option(options, allow=allow)
+        # 4. Remaining execute requests (e.g. unknown MCP servers or shell calls without command key)
+        if kind == "execute" or "run_command" in title:
+            denial = self._evaluate_shell("", raw_input)
+            logger.info("Permission decision for shell: allow=%s", denial is None)
+            return denial
 
-        # 5. File read / write / edit / delete
+        # 5. Web search / URL fetch (structured kind only)
+        if kind in ("search", "fetch"):
+            logger.info("Permission decision for web: allow=%s", self.enable_agy_web_search)
+            if self.enable_agy_web_search:
+                return None
+            return PermissionDenial(tool="web", reason="联网搜索与网页读取已被管理员禁用")
+
+        # 6. File read / write / edit / delete
         locations = tool_call.get("locations") or []
         if kind in ("read", "edit", "delete") or locations:
-            allow = self._check_file(kind, locations, raw_input)
-            logger.info("Permission decision for file [%s %s]: allow=%s", kind, locations, allow)
-            return self._select_option(options, allow=allow)
+            denial = self._evaluate_file(kind, locations, raw_input)
+            logger.info(
+                "Permission decision for file [%s]: allow=%s",
+                kind or "unknown",
+                denial is None,
+            )
+            return denial
 
-        return self._select_option(options, allow=True)
+        return None
 
-    def _check_shell(self, command: str, raw_input: dict[str, Any]) -> bool:
+    def _evaluate_shell(
+        self, command: str, raw_input: dict[str, Any]
+    ) -> PermissionDenial | None:
         if self.shell_execution_policy == "disabled":
-            return False
+            return PermissionDenial(tool="shell", reason="Shell 命令执行已被管理员禁用")
         cwd = (
             raw_input.get("cwd")
             or raw_input.get("Cwd")
@@ -191,29 +238,31 @@ class PermissionGuard:
             or raw_input.get("workingDir")
         )
         if cwd and not self._is_within_workspace(str(cwd)):
-            return False
+            return PermissionDenial(tool="shell", reason="Shell 命令工作目录超出允许的工作区范围")
         if self.shell_execution_policy == "workspace_unrestricted":
-            return True
+            return None
         if self.shell_execution_policy == "allowlist_only":
             stripped = command.strip()
-            if not stripped:
-                return False
-            return any(stripped.startswith(prefix) for prefix in self.shell_command_allowlist)
-        return False
+            if stripped and any(stripped.startswith(p) for p in self.shell_command_allowlist):
+                return None
+            return PermissionDenial(tool="shell", reason="Shell 命令不在管理员允许的白名单内")
+        return PermissionDenial(tool="shell", reason="Shell 命令执行被插件策略拒绝")
 
-    def _check_file(
+    def _evaluate_file(
         self,
         kind: str,
         locations: list[dict[str, Any]],
         raw_input: dict[str, Any],
-    ) -> bool:
+    ) -> PermissionDenial | None:
         if self.file_access_policy == "disabled":
-            return False
+            return PermissionDenial(tool="file", reason="本地文件访问已被管理员禁用")
         if self.file_access_policy == "unrestricted":
-            return True
-        is_write = kind in ("edit", "delete")
-        if is_write and self.file_access_policy == "readonly_workspace":
-            return False
+            return None
+        if kind in ("edit", "delete") and self.file_access_policy == "readonly_workspace":
+            return PermissionDenial(
+                tool="file",
+                reason="当前仅允许只读访问工作区，禁止修改或删除文件",
+            )
 
         paths: list[str] = [
             str(loc["path"]) for loc in locations if isinstance(loc, dict) and loc.get("path")
@@ -221,4 +270,6 @@ class PermissionGuard:
         for key in ("path", "Path", "TargetFile", "DirectoryPath", "SearchPath"):
             if val := raw_input.get(key):
                 paths.append(str(val))
-        return all(self._is_within_workspace(p) for p in paths)
+        if all(self._is_within_workspace(p) for p in paths):
+            return None
+        return PermissionDenial(tool="file", reason="文件访问路径超出允许的工作区范围")
