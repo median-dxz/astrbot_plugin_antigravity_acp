@@ -1494,7 +1494,7 @@ class AntigravitySessionManager:
 
                         is_cancelled = (
                             (abort_signal is not None and abort_signal.is_set())
-                            or (isinstance(result, dict) and result.get("stopReason") == "cancelled")
+                            or result.get("stopReason") == "cancelled"
                         )
                         if not is_cancelled and not has_reply_text and denials:
                             if not is_ephemeral:

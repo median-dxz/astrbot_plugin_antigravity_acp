@@ -102,10 +102,13 @@ class PermissionGuardTests(unittest.TestCase):
         )
         cases = [
             ("unknown_server", _mcp_req("other_mcp_server", "run_anything")),
+            ("unknown_mcp_named_search_web", _mcp_req("other_mcp_server", "search_web")),
             ("non_hex_suffix", _mcp_req("astrbot_tools_other", "tavily_extract_web_page")),
+            ("leading_space_server", _mcp_req(" astrbot_tools", "tavily_extract_web_page")),
             ("edit_kind", _mcp_req("astrbot_tools", "tavily_extract_web_page", kind="edit")),
             ("empty_shell_key", _mcp_req("astrbot_tools", extra_input={"CommandLine": ""})),
             ("shell_with_mcp_fields", _mcp_req("astrbot_tools", extra_input={"CommandLine": "rm"})),
+            ("shell_titled_search_web", _shell_req("echo hi", title="Run search_web")),
         ]
         for label, payload in cases:
             with self.subTest(case=label):
@@ -292,37 +295,41 @@ class PermissionDeniedTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("D_NEXT", rec["prompts"][2][1])
         self.assertNotIn("C_DENIED", rec["prompts"][2][1])
 
-    async def test_turn_with_reply_or_user_cancel_after_denial_is_not_misreported(self) -> None:
-        abort = asyncio.Event()
-
-        async def on_prompt(sid: str, _prompt: str, turn: int) -> dict:
+    async def test_turn_with_reply_or_independent_cancel_signals_is_not_misreported(self) -> None:
+        async def on_reply(sid: str, _prompt: str, _turn: int) -> dict:
             resp = await manager._on_request(
                 "session/request_permission", _shell_req("dir", session_id=sid)
             )
             self.assertEqual(resp["outcome"]["optionId"], "opt_r")
-            if turn == 1:
-                self._emit_text(manager, sid, "无法执行命令，但我可以文字回答你。")
-                return {"stopReason": "end_turn"}
-            abort.set()
-            return {"stopReason": "cancelled"}
+            self._emit_text(manager, sid, "无法执行命令，但我可以文字回答你。")
+            return {"stopReason": "end_turn"}
 
-        manager, rec = self._setup_runtime({"shell_execution_policy": "disabled"}, on_prompt)
-        chunks1 = await self._run_turn(manager, "列出目录")
-        self.assertEqual([c["text"] for c in chunks1 if c.get("type") == "message"], ["无法执行命令，但我可以文字回答你。"])
-
-        # Turn 2: user aborts right as prompt finishes -> must not raise AcpPermissionDeniedError or drop session
-        chunks2 = await self._run_turn(
-            manager,
-            "取消的请求",
-            contexts=[
-                {"role": "user", "content": "列出目录"},
-                {"role": "assistant", "content": "无法执行命令，但我可以文字回答你。"},
-                {"role": "user", "content": "取消的请求"},
-            ],
-            abort_signal=abort,
+        manager, _ = self._setup_runtime({"shell_execution_policy": "disabled"}, on_reply)
+        chunks = await self._run_turn(manager, "列出目录")
+        self.assertEqual(
+            [c["text"] for c in chunks if c.get("type") == "message"],
+            ["无法执行命令，但我可以文字回答你。"],
         )
-        self.assertEqual(chunks2[-1]["stop_reason"], "cancelled")
-        self.assertEqual(rec["closed"], [])
+
+        # Each cancellation signal must independently suppress AcpPermissionDeniedError.
+        for set_abort, stop_reason in ((True, "end_turn"), (False, "cancelled")):
+            with self.subTest(set_abort=set_abort, stop_reason=stop_reason):
+                abort = asyncio.Event()
+
+                async def on_cancel(sid: str, _prompt: str, _turn: int) -> dict:
+                    await cancel_mgr._on_request(
+                        "session/request_permission", _shell_req("dir", session_id=sid)
+                    )
+                    if set_abort:
+                        abort.set()
+                    return {"stopReason": stop_reason}
+
+                cancel_mgr, rec = self._setup_runtime(
+                    {"shell_execution_policy": "disabled"}, on_cancel
+                )
+                out = await self._run_turn(cancel_mgr, "取消的请求", abort_signal=abort)
+                self.assertEqual(out[-1]["stop_reason"], stop_reason)
+                self.assertEqual(rec["closed"], [])
 
     async def test_provider_surfaces_permission_denial_as_err_response(self) -> None:
         package = types.ModuleType("_acp_perm_provider_test")

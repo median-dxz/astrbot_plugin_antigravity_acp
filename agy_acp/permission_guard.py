@@ -139,18 +139,16 @@ class PermissionGuard:
         return {"outcome": {"outcome": "cancelled"}}
 
     @staticmethod
-    def _extract_astrbot_mcp_tool(
-        kind: str, raw_input: dict[str, Any], *, has_shell_key: bool
-    ) -> str | None:
+    def _extract_astrbot_mcp_tool(kind: str, raw_input: dict[str, Any]) -> str | None:
         """Identify verified AGY 1.6.1 local AstrBot MCP tool calls (`ServerName`/`ToolName`/`Arguments`)."""
-        if kind != "execute" or has_shell_key:
+        if kind != "execute":
             return None
         server = raw_input.get("ServerName")
         tool = raw_input.get("ToolName")
         args = raw_input.get("Arguments")
         if (
             isinstance(server, str)
-            and _ASTRBOT_MCP_SERVER_RE.fullmatch(server.strip())
+            and _ASTRBOT_MCP_SERVER_RE.fullmatch(server)
             and isinstance(tool, str)
             and tool.strip()
             and isinstance(args, dict)
@@ -179,10 +177,15 @@ class PermissionGuard:
         if tool_call_id.startswith("interaction_"):
             return None
 
-        has_shell_key = any(key in raw_input for key in SHELL_COMMAND_KEYS)
+        # 2. Explicit shell command fields always take precedence over MCP/title classification
+        if any(key in raw_input for key in SHELL_COMMAND_KEYS):
+            cmd = next((raw_input[k] for k in SHELL_COMMAND_KEYS if raw_input.get(k)), "")
+            denial = self._evaluate_shell(str(cmd), raw_input)
+            logger.info("Permission decision for shell: allow=%s", denial is None)
+            return denial
 
-        # 2. Local AstrBot MCP bridge tool call (verified AGY 1.6.1 execute/rawInput shape)
-        mcp_tool = self._extract_astrbot_mcp_tool(kind, raw_input, has_shell_key=has_shell_key)
+        # 3. Local AstrBot MCP bridge tool call (verified AGY 1.6.1 execute/rawInput shape)
+        mcp_tool = self._extract_astrbot_mcp_tool(kind, raw_input)
         if mcp_tool is not None:
             logger.info(
                 "Permission decision for astrbot mcp [%s]: allow=%s",
@@ -196,21 +199,20 @@ class PermissionGuard:
                 reason=f"AstrBot 工具 {mcp_tool} 的调用被拒绝",
             )
 
-        # 3. Web search / URL fetch
-        if kind in ("search", "fetch") or any(t in title for t in WEB_TOOLS):
+        # 4. Remaining execute requests (e.g. unknown MCP servers or shell calls without command key)
+        if kind == "execute" or "run_command" in title:
+            denial = self._evaluate_shell("", raw_input)
+            logger.info("Permission decision for shell: allow=%s", denial is None)
+            return denial
+
+        # 5. Web search / URL fetch (structured kind only)
+        if kind in ("search", "fetch"):
             logger.info("Permission decision for web: allow=%s", self.enable_agy_web_search)
             if self.enable_agy_web_search:
                 return None
             return PermissionDenial(tool="web", reason="联网搜索与网页读取已被管理员禁用")
 
-        # 4. Shell command execution
-        if kind == "execute" or has_shell_key or "run_command" in title:
-            cmd = next((raw_input[k] for k in SHELL_COMMAND_KEYS if raw_input.get(k)), "")
-            denial = self._evaluate_shell(str(cmd), raw_input)
-            logger.info("Permission decision for shell: allow=%s", denial is None)
-            return denial
-
-        # 5. File read / write / edit / delete
+        # 6. File read / write / edit / delete
         locations = tool_call.get("locations") or []
         if kind in ("read", "edit", "delete") or locations:
             denial = self._evaluate_file(kind, locations, raw_input)
