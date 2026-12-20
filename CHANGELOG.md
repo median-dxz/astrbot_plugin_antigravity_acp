@@ -7,7 +7,7 @@
 ### 修复
 
 - **修复 AGY 1.6.x 本地 MCP 工具调用被误判为 Shell 命令的问题**：适配 AGY 1.6.1 实际权限请求结构（`rawInput.ServerName` / `ToolName` / `Arguments`），不再错误屏蔽 Astrbot 提供的网页读取、定时任务等 `@llm_tool` 调用。
-- **修复权限拒绝后的静默空回复与会话污染**：记录单轮权限拒绝结果；当模型未产生有效正文且非用户主动取消时，向用户返回脱敏后的明确权限提示（`LLMResponse(role="err")`），并失效清理当前 ACP 会话。
+- **修复权限拒绝后的静默空回复与会话污染**：记录单轮权限拒绝结果；当模型未产生有效正文且非用户主动取消时，向用户返回脱敏后的明确权限提示（`LLMResponse(role="err")`），同时清理并修复当前 ACP 会话。
 - **修复 AstrBot 4.30+ MCP 工具执行兼容性**：新增双版本导入解析，兼容 AstrBot 4.30+ 迁移后的 `astrbot.core.astr_agent_runtime.tool_executor.FunctionToolExecutor` 与 `astrbot.api.agents`，同时保持对 4.29.x 的向后兼容。
 - **修复 MCP 桥接工具过滤边界与误杀问题**：
   - 联网搜索去重改为按 13 个明确搜索工具名过滤（补齐 `web_search_firecrawl`），不再按模块前缀误过滤 `tavily_extract_web_page`、`deepseek_fetch_web_page` 等 URL 正文提取工具；
