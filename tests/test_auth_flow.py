@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 import importlib
 import sys
 import tempfile
 import types
 import unittest
+from contextlib import suppress
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -25,7 +25,7 @@ class _NoopLogger:
 
 
 api = types.ModuleType("astrbot.api")
-api.logger = _NoopLogger()
+setattr(api, "logger", _NoopLogger())  # noqa: B010
 sys.modules["astrbot"] = types.ModuleType("astrbot")
 sys.modules["astrbot.api"] = api
 
@@ -88,8 +88,9 @@ def command_group(*args, **kwargs):
 
 _star_tools = types.SimpleNamespace(
     get_data_dir=staticmethod(
-        lambda plugin_name="astrbot_plugin_antigravity_acp": Path(tempfile.gettempdir())
-        / plugin_name
+        lambda plugin_name="astrbot_plugin_antigravity_acp": (
+            Path(tempfile.gettempdir()) / plugin_name
+        )
     )
 )
 
@@ -252,7 +253,9 @@ class AuthFlowTests(unittest.IsolatedAsyncioTestCase):
         self.manager.configure({})
         client = types.SimpleNamespace(
             running=True,
-            request=AsyncMock(return_value={"_meta": {"antigravity": {"tier": {"name": "current"}}}}),
+            request=AsyncMock(
+                return_value={"_meta": {"antigravity": {"tier": {"name": "current"}}}}
+            ),
         )
         self.manager._client = client
         self.manager.authenticate = AsyncMock()
@@ -316,8 +319,8 @@ class AuthFlowTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         event = types.SimpleNamespace(plain_result=lambda text: text)
-        status_out = [r async for r in plugin.agy_status(event)][0]
-        auth_out = [r async for r in plugin.agy_auth(event)][0]
+        status_out = await anext(plugin.agy_status(event))
+        auth_out = await anext(plugin.agy_auth(event))
         self.assertIn("降级兼容", status_out)
         self.assertIn("agy update", status_out)
         self.assertIn("兼容性提示", auth_out)

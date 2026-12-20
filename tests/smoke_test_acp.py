@@ -27,8 +27,8 @@ from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agy_acp import installer  # noqa: E402
-from agy_acp.acp_client import AcpClient  # noqa: E402
+from agy_acp import installer
+from agy_acp.acp_client import AcpClient
 
 
 def _log(fmt: str, *args: Any) -> None:

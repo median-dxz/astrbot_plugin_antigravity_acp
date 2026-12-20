@@ -21,3 +21,8 @@ typeCheckingMode = "basic"
 [tool.ruff]
 target-version = "py312"
 line-length = 100
+
+[dependency-groups]
+dev = [
+    "pydantic>=2.14.4",
+]
