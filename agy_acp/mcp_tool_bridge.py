@@ -53,6 +53,24 @@ def should_expose_astrbot_tool(tool: Any, *, enable_agy_web_search: bool = True)
     return True
 
 
+def _resolve_astrbot_tool_runtime() -> tuple[Any, Any, Any]:
+    """Import AstrBot tool executor and agent context across 4.30+ and 4.29.x."""
+    try:
+        from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
+    except ImportError:
+        from astrbot.core.astr_agent_tool_exec import (  # type: ignore[import-not-found]
+            FunctionToolExecutor,
+        )
+    try:
+        from astrbot.api.agents import AgentContextWrapper, AstrAgentContext
+    except ImportError:
+        from astrbot.core.astr_agent_context import (  # type: ignore[import-not-found]
+            AgentContextWrapper,
+            AstrAgentContext,
+        )
+    return AgentContextWrapper, AstrAgentContext, FunctionToolExecutor
+
+
 @dataclass
 class TurnToolContext:
     session_key: str
@@ -253,8 +271,9 @@ class LocalHttpMcpBridge:
         logger.info("MCP bridge executing AstrBot tool: %s", tool_name)
         try:
             if ctx.event is not None and ctx.star_context is not None:
-                from astrbot.core.astr_agent_context import AgentContextWrapper, AstrAgentContext
-                from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+                AgentContextWrapper, AstrAgentContext, FunctionToolExecutor = (
+                    _resolve_astrbot_tool_runtime()
+                )
 
                 run_ctx = AgentContextWrapper(
                     context=AstrAgentContext(context=ctx.star_context, event=ctx.event)
