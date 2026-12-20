@@ -22,7 +22,7 @@
     "type": "object",
     "items": {
       "enable_agy_web_search": {
-        "description": "启用 AGY 原生 Google 联网搜索与网页读取 (search_web / read_url_content)",
+        "description": "启用 AGY 原生 Google 联网搜索 (search_web)",
         "type": "bool",
         "default": true
       },
