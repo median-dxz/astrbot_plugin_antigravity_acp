@@ -17,6 +17,8 @@ from astrbot.api import logger
 PERF_CONTEXT = web.RequestKey("acp_perf_context", dict)
 
 COMPUTER_TOOL_MODULE_PREFIX = "astrbot.core.tools.computer_tools"
+SUBAGENT_TOOL_MODULE_PREFIX = "astrbot.core.astr_agent_runtime.tools.subagent"
+SUBAGENT_TOOL_ORIGIN = "astrbot.core.astr_agent_runtime.main_agent.subagent"
 WEB_SEARCH_TOOL_MODULE_PREFIX = "astrbot.core.tools.web_search_tools"
 WEB_SEARCH_TOOL_NAMES = frozenset(
     {
@@ -43,6 +45,8 @@ def should_expose_astrbot_tool(tool: Any, *, enable_agy_web_search: bool = True)
     mod = type(tool).__module__
     origin = getattr(tool, "handler_module_path", "") or ""
     if mod.startswith(COMPUTER_TOOL_MODULE_PREFIX) or origin == "computer_tools":
+        return False
+    if mod.startswith(SUBAGENT_TOOL_MODULE_PREFIX) or origin == SUBAGENT_TOOL_ORIGIN:
         return False
     if enable_agy_web_search and (
         mod.startswith(WEB_SEARCH_TOOL_MODULE_PREFIX)
