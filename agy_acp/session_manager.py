@@ -595,6 +595,15 @@ class AntigravitySessionManager:
             return True
         return False
 
+    async def fetch_model_options(self) -> list[dict[str, Any]]:
+        result = await self.check_login(require_models=True)
+        # AstrBot Dashboard exposes ValueError messages to the administrator.
+        if result.error_code == -32000:
+            raise ValueError("Antigravity 未登录或登录已失效，请管理员发送 /agy login 完成授权。")
+        if not result.authenticated:
+            raise ValueError(result.error_message)
+        return self.model_select_options
+
     async def check_login(self, *, require_models: bool = False) -> LoginCheckResult:
         """通过常驻 ACP 协议快速检查登录状态（-32000 表示未认证），可选刷新模型列表。"""
         try:
@@ -607,11 +616,7 @@ class AntigravitySessionManager:
             )
 
         version = str(self.agent_info.get("version", "未知"))
-        if (
-            self.tier_info
-            and self.tier_info.get("name")
-            and (not require_models or self.model_select_options)
-        ):
+        if not require_models and self.tier_info.get("name"):
             return LoginCheckResult(
                 authenticated=True,
                 tier_name=str(self.tier_info.get("name")),
@@ -647,8 +652,14 @@ class AntigravitySessionManager:
                 tier_name=str(self.tier_info.get("name", "默认")),
                 acp_version=version,
             )
+        except TimeoutError:
+            return LoginCheckResult(
+                authenticated=False, acp_version=version, error_message="ACP 登录状态检查超时（15 秒）。"
+            )
         except AcpError as exc:
             if exc.code == -32000:
+                self.tier_info = {}
+                self.model_select_options = []
                 return LoginCheckResult(
                     authenticated=False,
                     acp_version=version,

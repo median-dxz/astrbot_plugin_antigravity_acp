@@ -74,21 +74,7 @@ class AntigravityACPProvider(Provider):
         self._key = key
 
     async def get_models(self) -> list[str]:
-        runtime_manager = get_runtime_manager()
-        # Connect to ACP daemon if not yet ready so we discover dynamic models
-        if runtime_manager._client is None or not runtime_manager._client.running:
-            try:
-                await runtime_manager.ensure_started()
-            except Exception as exc:
-                logger.debug("Daemon not ready during get_models discovery: %s", exc)
-
-        # Model select options are populated upon session creation.
-        # If not populated yet, run a lightweight login/session probe to capture dynamic models.
-        if not runtime_manager.model_select_options:
-            try:
-                await runtime_manager.check_login(require_models=True)
-            except Exception as exc:
-                logger.debug("Model discovery probe during get_models failed: %s", exc)
+        options = await get_runtime_manager().fetch_model_options()
 
         models: list[str] = []
 
@@ -102,7 +88,7 @@ class AntigravityACPProvider(Provider):
                 models.append(cleaned)
 
         # 1. From ACP session config options (model select options)
-        for opt in runtime_manager.model_select_options:
+        for opt in options:
             if isinstance(opt, dict):
                 _add_model(opt.get("value"))
 

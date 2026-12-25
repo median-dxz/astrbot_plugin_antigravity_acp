@@ -120,23 +120,20 @@ class AntigravityACPPlugin(Star):
     async def agy_models(self, event: AstrMessageEvent) -> AsyncGenerator[MessageEventResult, None]:
         """连接 ACP 并列出当前账号可用模型"""
         try:
-            await self.runtime.ensure_started()
+            options = await self.runtime.fetch_model_options()
         except Exception as exc:
-            yield event.plain_result(f"启动 Antigravity ACP 失败: {exc}")
+            yield event.plain_result(f"拉取模型列表失败：{exc}")
             return
-
-        lines = []
 
         select_models = [
             f"- {m.get('value')} ({m.get('name')})"
-            for m in self.runtime.model_select_options
+            for m in options
             if isinstance(m, dict)
         ]
-        if select_models:
-            lines.append("ACP 服务端模型:")
-            lines.extend(select_models)
-
-        yield event.plain_result("\n".join(lines))
+        if not select_models:
+            yield event.plain_result("已登录，但 ACP 未返回可用模型。")
+            return
+        yield event.plain_result("ACP 服务端模型:\n" + "\n".join(select_models))
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @agy_group.command("auth")
