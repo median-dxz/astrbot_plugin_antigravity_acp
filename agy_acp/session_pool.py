@@ -219,11 +219,3 @@ class SessionPool:
             if removed is not None:
                 await self._flush_persisted()
             return removed
-
-    async def clear_all(self, *, clear_persisted: bool = False) -> None:
-        self._sessions.clear()
-        if clear_persisted:
-            async with self._persist_lock:
-                self._persisted.clear()
-                self._loaded = True
-                await self._kv_store.delete(PERSIST_KEY)

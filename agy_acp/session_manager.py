@@ -8,7 +8,6 @@ import re
 import shutil
 import time
 import uuid
-import webbrowser
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
@@ -270,8 +269,9 @@ class AntigravitySessionManager:
         self.compatibility = CompatibilityStatus()
         self.model_select_options: list[dict[str, Any]] = []
         self.last_auth_url: str | None = None
-        self._is_authenticating: bool = False
-        self._auth_url_event: asyncio.Event = asyncio.Event()
+        self.login_origin: str | None = None
+        self.code_submitted: asyncio.Future[None] | None = None
+        self._code_input: asyncio.StreamWriter | None = None
         self._current_auth_task: asyncio.Task[None] | None = None
 
     @property
@@ -388,13 +388,6 @@ class AntigravitySessionManager:
 
     def _on_auth_url(self, url: str) -> None:
         self.last_auth_url = url
-        self._auth_url_event.set()
-        logger.warning("Google OAuth sign-in required: %s", url)
-        if self._is_authenticating:
-            try:
-                webbrowser.open(url)
-            except Exception as exc:
-                logger.warning("Failed to open browser automatically: %s", exc)
 
     async def ensure_started(self) -> AcpClient:
         if self._closed:
@@ -542,24 +535,57 @@ class AntigravitySessionManager:
         except Exception as exc:
             logger.warning("Background ACP warmup skipped: %s", exc)
 
-    async def authenticate(self) -> None:
-        client = await self.ensure_started()
-        self.last_auth_url = None
-        self._auth_url_event.clear()
-        self._is_authenticating = True
-        try:
-            await asyncio.wait_for(
-                client.request("authenticate", {"methodId": "oauth-personal"}), timeout=300
+    async def authenticate(self, login_url: asyncio.Future[str], *, no_browser: bool) -> None:
+        profile = (self.data_root / "profile").resolve()
+        profile.mkdir(parents=True, exist_ok=True)
+        args = ["login", "--no-browser"] if no_browser else ["login"]
+        async with asyncio.timeout(300):
+            proc = await asyncio.create_subprocess_exec(
+                installer.resolve_command(self.command),
+                # login accepts the global underscore spelling only before the subcommand.
+                "--gemini_dir",
+                str(profile),
+                *args,
+                env=installer.build_env(self.proxy_url or None),
+                stdin=asyncio.subprocess.PIPE if no_browser else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
             )
-            await self.pool.clear_all(clear_persisted=True)
-            logger.info(
-                "ACP authentication RPC succeeded; cleared previous session bindings."
-            )
-            self._warmup_task = asyncio.create_task(
-                self._probe_after_auth(), name="agy-post-auth-probe"
-            )
-        finally:
-            self._is_authenticating = False
+            try:
+                assert proc.stdout is not None
+                async for line in proc.stdout:
+                    text = line.decode("utf-8", errors="replace").strip()
+                    if text.startswith("https://accounts.google.com/") and not login_url.done():
+                        if no_browser:
+                            self._code_input = proc.stdin
+                        login_url.set_result(text)
+                    elif "provided but not defined" in text:
+                        raise RuntimeError("当前 agy 不支持此登录参数，请升级 CLI。")
+                status = await proc.wait()
+                if status:
+                    raise RuntimeError(f"agy login 退出码 {status}，请检查代理、授权及 CLI 版本。")
+            finally:
+                self._code_input = None
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+
+        self.tier_info = {}
+        self.model_select_options = []
+        result = await self.check_login(require_models=True)
+        if not result.authenticated:
+            raise RuntimeError(f"CLI 已完成登录，但 ACP 验证失败：{result.error_message}")
+
+    async def submit_login_code(self, code: str) -> None:
+        writer = self._code_input
+        submitted = self.code_submitted
+        if writer is None or submitted is None:
+            raise RuntimeError("当前没有等待授权码的登录请求。")
+        self._code_input = None
+        writer.write((code + "\n").encode())
+        await writer.drain()
+        writer.close()
+        submitted.set_result(None)
 
     def cancel_authentication(self) -> bool:
         """取消当前正在进行的登录认证请求。"""
@@ -569,14 +595,12 @@ class AntigravitySessionManager:
             return True
         return False
 
-    async def _probe_after_auth(self) -> None:
-        try:
-            if not self.tier_info or not self.model_select_options:
-                with suppress(Exception):
-                    await self.check_login(require_models=True)
-            logger.info("Post-authentication ACP probe complete.")
-        except Exception as exc:
-            logger.warning("Post-authentication ACP probe skipped: %s", exc)
+    async def fetch_model_options(self) -> list[dict[str, Any]]:
+        result = await self.check_login(require_models=True)
+        # AstrBot Dashboard exposes ValueError messages to the administrator.
+        if not result.authenticated:
+            raise ValueError(result.error_message)
+        return self.model_select_options
 
     async def check_login(self, *, require_models: bool = False) -> LoginCheckResult:
         """通过常驻 ACP 协议快速检查登录状态（-32000 表示未认证），可选刷新模型列表。"""
@@ -590,11 +614,7 @@ class AntigravitySessionManager:
             )
 
         version = str(self.agent_info.get("version", "未知"))
-        if (
-            self.tier_info
-            and self.tier_info.get("name")
-            and (not require_models or self.model_select_options)
-        ):
+        if not require_models and self.tier_info.get("name"):
             return LoginCheckResult(
                 authenticated=True,
                 tier_name=str(self.tier_info.get("name")),
@@ -630,14 +650,20 @@ class AntigravitySessionManager:
                 tier_name=str(self.tier_info.get("name", "默认")),
                 acp_version=version,
             )
+        except TimeoutError:
+            return LoginCheckResult(
+                authenticated=False, acp_version=version, error_message="ACP 登录状态检查超时（15 秒）。"
+            )
         except AcpError as exc:
             if exc.code == -32000:
+                self.tier_info = {}
+                self.model_select_options = []
                 return LoginCheckResult(
                     authenticated=False,
                     acp_version=version,
                     auth_url=self.last_auth_url,
-                    error_code=-32000,
-                    error_message=str(exc),
+                    error_code=exc.code,
+                    error_message="Antigravity 未登录或登录已失效，使用 /agy login 完成授权。",
                 )
             return LoginCheckResult(
                 authenticated=False,

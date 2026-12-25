@@ -38,7 +38,7 @@
 
 ### 🚫 它不会做什么
 
-- **不会保存、复制或上传你的账号凭据**：OAuth 登录与凭据全程由本机官方 `agy` CLI 独立保管，插件只走标准 ACP 协议通信。
+- **登录凭据由官方 CLI 保管**。无浏览器模式下插件将一次性授权码写入 CLI 标准输入。聊天平台和 AstrBot 可能保留消息记录，请仅在可信私聊中操作。
 - **不会接管全套会话管理与人格系统**：聊天记录、会话切换、上下文压缩、人设与记忆依然完全由 AstrBot 原生接管，插件只做最薄的一层协议桥接。
 - **不会修改 AstrBot 源码，也不会内置或偷偷下载二进制文件**：纯标准插件运行，直接调用你本机已安装的官方 Antigravity CLI。
 - **不会默认开放本机写入或终端命令执行**：默认关闭 `run_command`、文件仅限工作区只读，绝不在未经授权的情况下触碰宿主环境。
@@ -72,7 +72,7 @@ AstrBot (外层)                          Antigravity ACP (内层)
    https://github.com/median-dxz/astrbot_plugin_antigravity_acp
    ```
    （或直接克隆至 `data/plugins/astrbot_plugin_antigravity_acp` 后重载插件）
-2. 若本机尚未完成授权，在聊天中发送 `/agy login` 按提示完成官方 OAuth 登录。
+2. 在管理员私聊中发送 `/agy login`，在运行 AstrBot 的电脑上完成 Google 授权。Docker 或无桌面环境请使用 `/agy login --no-browser`。
 3. 在 AstrBot「服务提供商」中选择 `Google Antigravity (ACP)`（类型 `Antigravity ACP`）与目标模型，即可开箱使用。
 
 ## 🛠️ 管理指令
@@ -84,7 +84,17 @@ AstrBot (外层)                          Antigravity ACP (内层)
 | `/agy status` | 查看 ACP 运行状态、版本兼容性、订阅层级、MCP 端口、Profile 路径与会话统计 |
 | `/agy models` | 拉取并列出当前账号可用模型与配置选项 |
 | `/agy auth` | 检查当前 ACP 登录、订阅层级与版本兼容状态 |
-| `/agy login [--abort]` | 发起当前插件 profile 的官方 OAuth 登录（`--abort` 取消等待） |
+| `/agy login [--no-browser \| --code <授权码> \| --abort]` | 发起 Google 登录，支持浏览器授权和无浏览器授权 |
+
+### 登录方式
+
+- **本机登录**：发送 `/agy login`，在运行 AstrBot 的电脑上通过自动打开的浏览器完成授权。
+- **无浏览器登录**：管理员私聊发送 `/agy login --no-browser`，在手机或另一台电脑上打开链接完成授权，再回到原私聊发送 `/agy login --code <授权码>`。
+- **取消登录**：发送 `/agy login --abort`。登录请求默认在 5 分钟后超时。
+
+授权码提交进度和取消结果由最初的 `/agy login` 请求统一回复。`--code` 和 `--abort` 操作成功时不再单独回复。
+
+Docker 部署请持久化插件数据目录，确保容器运行用户可读写其中的 `profile`。手动登录时请在同一容器中用相同用户执行 `agy --gemini_dir "<插件数据目录>/profile" login --no-browser`。全局参数使用下划线并放在 `login` 前。插件不会强制切换系统凭据库或文件存储模式。
 
 ## ⚙️ 配置说明
 
