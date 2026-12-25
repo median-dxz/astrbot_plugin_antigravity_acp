@@ -551,10 +551,7 @@ class AntigravitySessionManager:
             await asyncio.wait_for(
                 client.request("authenticate", {"methodId": "oauth-personal"}), timeout=300
             )
-            await self.pool.clear_all(clear_persisted=True)
-            logger.info(
-                "ACP authentication RPC succeeded; cleared previous session bindings."
-            )
+            logger.info("ACP authentication RPC succeeded.")
             self._warmup_task = asyncio.create_task(
                 self._probe_after_auth(), name="agy-post-auth-probe"
             )
