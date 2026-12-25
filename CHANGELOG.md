@@ -4,8 +4,13 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 管理员可私聊发送 `/agy login --no-browser` 获取授权链接，通过 `/agy login --code <授权码>` 完成无浏览器登录。
+
 ### 修复
 
+- `/agy login` 改用官方 CLI 打开 Google 登录页，绕开 ACP 本地登录页的 WebSocket 黑屏问题。两种登录方式均沿用插件的 profile 和代理设置。
 - 登录成功后保留已有 ACP 会话及其持久化映射。重启后若某个会话恢复失败，仅重建该会话。
 
 ## [0.2.2] - 2026-12-20

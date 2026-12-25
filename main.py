@@ -113,8 +113,6 @@ class AntigravityACPPlugin(Star):
             f"- 文件访问沙盒: {st.get('file_policy')}",
             f"- 内置联网搜索: {'开启' if st.get('web_search') else '关闭'}",
         ]
-        if self.runtime.last_auth_url:
-            lines.append(f"- 最近授权链接: {self.runtime.last_auth_url}")
         yield event.plain_result("\n".join(lines))
 
     @filter.permission_type(filter.PermissionType.ADMIN)
@@ -161,12 +159,7 @@ class AntigravityACPPlugin(Star):
                 f"{compat_line}"
             )
         elif result.error_code == -32000:
-            auth_tip = f"\n- 授权链接: {result.auth_url}" if result.auth_url else ""
-            display = (
-                f"- 登录状态: 未登录 {auth_tip}\n"
-                ""  # tips
-                "请使用 /agy login 登录"
-            )
+            display = "- 登录状态: 未登录\n请使用 /agy login 登录，无浏览器时请私聊发送 /agy login --no-browser。"
         else:
             prefix = f"ACP 错误 [{result.error_code}]: " if result.error_code is not None else ""
             compat_tip = (
@@ -180,61 +173,73 @@ class AntigravityACPPlugin(Star):
     @filter.permission_type(filter.PermissionType.ADMIN)
     @agy_group.command("login")
     async def agy_login(
-        self, event: AstrMessageEvent, action: str = ""
+        self, event: AstrMessageEvent, action: str = "", code: str = ""
     ) -> AsyncGenerator[MessageEventResult, None]:
-        """显式发起当前 ACP profile 的 OAuth（使用 /agy login --abort 取消）。"""
-        if action.strip() == "--abort":
-            if self.runtime.cancel_authentication():
-                yield event.plain_result("已取消当前正在进行的认证。")
+        """使用官方 CLI 登录，支持 --no-browser、--code 和 --abort。"""
+        runtime = self.runtime
+        action = action.strip()
+        if action == "--abort":
+            cancelled = runtime.cancel_authentication()
+            yield event.plain_result("已取消当前登录。" if cancelled else "当前没有正在进行的认证请求。")
+            return
+        if action in ("--no-browser", "--code") and not event.is_private_chat():
+            yield event.plain_result("请在管理员私聊中进行无浏览器登录，切勿在群内发送授权码。")
+            return
+        if action == "--code":
+            if not code or any(c.isspace() for c in code):
+                yield event.plain_result("请使用 /agy login --code <授权码>")
+                return
+            if runtime.login_origin != event.unified_msg_origin:
+                yield event.plain_result("请在发起无浏览器登录的原私聊中提交授权码。")
+                return
+            try:
+                await runtime.submit_login_code(code)
+            except (RuntimeError, OSError) as exc:
+                yield event.plain_result(str(exc))
             else:
-                yield event.plain_result("当前没有正在进行的认证请求。")
+                yield event.plain_result("授权码已提交，正在验证登录状态。")
+            return
+        if action not in ("", "--no-browser") or code:
+            yield event.plain_result("用法：/agy login [--no-browser | --code <授权码> | --abort]")
+            return
+        if runtime._current_auth_task is not None:
+            yield event.plain_result("当前已有登录请求。如需取消，请发送 /agy login --abort")
             return
 
-        if (
-            self.runtime._current_auth_task is not None
-            and not self.runtime._current_auth_task.done()
-        ):
-            tip = f"授权链接：{self.runtime.last_auth_url}\n" if self.runtime.last_auth_url else ""
-            yield event.plain_result(
-                f"当前已有一个认证请求正在进行中。\n{tip}如需取消，请发送：/agy login --abort"
-            )
-            return
-
-        auth_task = asyncio.create_task(self.runtime.authenticate())
-        self.runtime._current_auth_task = auth_task
-
-        # 快速等待 auth URL 生成或 task 提前结束
-        wait_url_task = asyncio.create_task(self.runtime._auth_url_event.wait())
-        done, _ = await asyncio.wait(
-            [auth_task, wait_url_task],
-            timeout=15,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if not wait_url_task.done():
-            wait_url_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await wait_url_task
-
-        if self.runtime.last_auth_url and not auth_task.done():
-            yield event.plain_result(
-                "请在浏览器中完成 Antigravity 账号授权：\n"
-                f"{self.runtime.last_auth_url}\n\n"
-                "（已尝试自动唤起浏览器；如需要取消本次登录，请发送 /agy login --abort）"
-            )
-
+        no_browser = action == "--no-browser"
+        runtime.login_origin = event.unified_msg_origin if no_browser else None
+        login_url = asyncio.get_running_loop().create_future()
+        auth_task = asyncio.create_task(runtime.authenticate(login_url, no_browser=no_browser))
+        runtime._current_auth_task = auth_task
         try:
+            await asyncio.wait([auth_task, login_url], return_when=asyncio.FIRST_COMPLETED)
+            if not auth_task.done():
+                if no_browser:
+                    tip = f"请打开链接授权，再在此私聊发送 /agy login --code <授权码>\n{login_url.result()}"
+                else:
+                    tip = "请在运行 AstrBot 的电脑上完成浏览器授权。"
+                    if event.is_private_chat():
+                        tip += f"若未自动打开，请在该电脑访问以下链接。\n{login_url.result()}"
+                yield event.plain_result(
+                    f"{tip}\n登录等待 5 分钟，取消请发送 /agy login --abort"
+                )
             await auth_task
-            yield event.plain_result(
-                "已完成 Antigravity 登录！\n可使用 AstrBot 自带的模型测试验证模型可用性。"
-            )
+            yield event.plain_result("已完成 Antigravity 登录，ACP 验证通过。")
         except asyncio.CancelledError:
-            yield event.plain_result("登录认证已手动取消。")
+            if not auth_task.cancelled():
+                raise
+            yield event.plain_result("登录认证已取消。")
         except TimeoutError:
             yield event.plain_result("登录认证超时。")
-        except Exception as exc:
-            yield event.plain_result(f"登录认证失败: {exc}")
+        except (OSError, RuntimeError) as exc:
+            yield event.plain_result(f"登录认证失败：{exc}")
         finally:
-            self.runtime._current_auth_task = None
+            if not auth_task.done():
+                auth_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await auth_task
+            runtime._current_auth_task = None
+            runtime.login_origin = None
 
     async def terminate(self) -> None:
         """Cleanly shut down ACP daemon and HTTP MCP server on plugin unload/reload."""

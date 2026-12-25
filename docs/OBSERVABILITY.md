@@ -56,7 +56,7 @@
 ### 未认证或认证失效（错误码 `-32000`）
 
 - 当 ACP 在 `session/new` 或 `session/resume` 返回 `-32000` 时，插件会快速失败并抛出 `AcpAuthenticationRequiredError`，不会在聊天链路中静默阻塞重试。
-- 使用 `/agy auth` 查看当前认证、订阅层级与兼容性状态；需要重新登录时，发送 `/agy login` 获取官方 OAuth 链接并完成授权（如需中止等待中的登录，可执行 `/agy login --abort`）。
+- 使用 `/agy auth` 查看认证状态。发送 `/agy login` 在本机浏览器授权，或私聊发送 `/agy login --no-browser` 后用 `/agy login --code <授权码>` 提交授权码。可用 `/agy login --abort` 中止等待。
 
 ### 服务端执行中止（`AcpExecutionError`）
 

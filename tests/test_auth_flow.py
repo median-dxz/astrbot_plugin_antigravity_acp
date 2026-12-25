@@ -10,7 +10,7 @@ import types
 import unittest
 from contextlib import suppress
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
 _plugin_root = Path(__file__).resolve().parents[1]
 if str(_plugin_root) not in sys.path:
@@ -207,7 +207,7 @@ class AuthFlowTests(unittest.IsolatedAsyncioTestCase):
         plugin.context = None
         plugin.runtime = self.manager
 
-        event = types.SimpleNamespace(plain_result=lambda text: text)
+        event = types.SimpleNamespace(plain_result=str, is_private_chat=lambda: True)
         results = [r async for r in plugin.agy_login(event, action="--abort")]
         self.assertEqual(len(results), 1)
         self.assertIsNone(self.manager._current_auth_task)
@@ -215,9 +215,9 @@ class AuthFlowTests(unittest.IsolatedAsyncioTestCase):
         probe_url = "https://accounts.google.com/prompt-probe"
         auth_future = asyncio.Future()
 
-        async def fake_authenticate() -> None:
-            self.manager.last_auth_url = probe_url
-            self.manager._auth_url_event.set()
+        async def fake_authenticate(login_url, *, no_browser: bool) -> None:
+            self.assertFalse(no_browser)
+            login_url.set_result(probe_url)
             await auth_future
 
         self.manager.authenticate = fake_authenticate
@@ -236,6 +236,34 @@ class AuthFlowTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(StopAsyncIteration):
             await login_gen.__anext__()
         self.assertIsNone(self.manager._current_auth_task)
+
+    async def test_headless_login_accepts_code_only_once_from_original_private_chat(self) -> None:
+        plugin = AntigravityACPPlugin.__new__(AntigravityACPPlugin)
+        plugin.runtime = self.manager
+        event = types.SimpleNamespace(
+            plain_result=str, is_private_chat=lambda: True, unified_msg_origin="private:admin"
+        )
+        stdout = asyncio.StreamReader()
+        stdout.feed_data(b"  https://accounts.google.com/o/oauth2/auth?test\n")
+        stdin = Mock(drain=AsyncMock())
+        stdin.close.side_effect = stdout.feed_eof
+        proc = Mock(stdout=stdout, stdin=stdin, wait=AsyncMock(return_value=0), returncode=0)
+        self.manager.check_login = AsyncMock(return_value=types.SimpleNamespace(authenticated=True))
+        with (
+            patch.object(session_manager_mod.installer, "resolve_command", return_value="agy"),
+            patch.object(asyncio, "create_subprocess_exec", return_value=proc),
+        ):
+            login = plugin.agy_login(event, "--no-browser")
+            await anext(login)
+            event.unified_msg_origin = "private:other"
+            await anext(plugin.agy_login(event, "--code", "wrong"))
+            stdin.write.assert_not_called()
+            event.unified_msg_origin = "private:admin"
+            await anext(plugin.agy_login(event, "--code", "example"))
+            await anext(plugin.agy_login(event, "--code", "duplicate"))
+            stdin.write.assert_called_once_with(b"example\n")
+            async for _ in login:
+                pass
 
     async def test_warmup_skips_cleanly_when_unauthenticated(self) -> None:
         """warmup_ephemeral catches AcpAuthenticationRequiredError and exits quietly."""
