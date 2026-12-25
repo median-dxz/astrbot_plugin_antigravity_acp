@@ -179,8 +179,10 @@ class AntigravityACPPlugin(Star):
         runtime = self.runtime
         action = action.strip()
         if action == "--abort":
-            cancelled = runtime.cancel_authentication()
-            yield event.plain_result("已取消当前登录。" if cancelled else "当前没有正在进行的认证请求。")
+            if runtime.cancel_authentication():
+                event.stop_event()
+            else:
+                yield event.plain_result("当前没有正在进行的认证请求。")
             return
         if action in ("--no-browser", "--code") and not event.is_private_chat():
             yield event.plain_result("请在管理员私聊中进行无浏览器登录，切勿在群内发送授权码。")
@@ -197,7 +199,7 @@ class AntigravityACPPlugin(Star):
             except (RuntimeError, OSError) as exc:
                 yield event.plain_result(str(exc))
             else:
-                yield event.plain_result("授权码已提交，正在验证登录状态。")
+                event.stop_event()
             return
         if action not in ("", "--no-browser") or code:
             yield event.plain_result("用法：/agy login [--no-browser | --code <授权码> | --abort]")
@@ -209,6 +211,8 @@ class AntigravityACPPlugin(Star):
         no_browser = action == "--no-browser"
         runtime.login_origin = event.unified_msg_origin if no_browser else None
         login_url = asyncio.get_running_loop().create_future()
+        if no_browser:
+            runtime.code_submitted = asyncio.get_running_loop().create_future()
         auth_task = asyncio.create_task(runtime.authenticate(login_url, no_browser=no_browser))
         runtime._current_auth_task = auth_task
         try:
@@ -223,6 +227,12 @@ class AntigravityACPPlugin(Star):
                 yield event.plain_result(
                     f"{tip}\n登录等待 5 分钟，取消请发送 /agy login --abort"
                 )
+            if runtime.code_submitted is not None:
+                await asyncio.wait(
+                    [auth_task, runtime.code_submitted], return_when=asyncio.FIRST_COMPLETED
+                )
+                if runtime.code_submitted.done():
+                    yield event.plain_result("授权码已提交，正在验证登录状态。")
             await auth_task
             yield event.plain_result("已完成 Antigravity 登录，ACP 验证通过。")
         except asyncio.CancelledError:
@@ -240,6 +250,7 @@ class AntigravityACPPlugin(Star):
                     await auth_task
             runtime._current_auth_task = None
             runtime.login_origin = None
+            runtime.code_submitted = None
 
     async def terminate(self) -> None:
         """Cleanly shut down ACP daemon and HTTP MCP server on plugin unload/reload."""

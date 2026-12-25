@@ -270,6 +270,7 @@ class AntigravitySessionManager:
         self.model_select_options: list[dict[str, Any]] = []
         self.last_auth_url: str | None = None
         self.login_origin: str | None = None
+        self.code_submitted: asyncio.Future[None] | None = None
         self._code_input: asyncio.StreamWriter | None = None
         self._current_auth_task: asyncio.Task[None] | None = None
 
@@ -577,12 +578,14 @@ class AntigravitySessionManager:
 
     async def submit_login_code(self, code: str) -> None:
         writer = self._code_input
-        if writer is None:
+        submitted = self.code_submitted
+        if writer is None or submitted is None:
             raise RuntimeError("当前没有等待授权码的登录请求。")
         self._code_input = None
         writer.write((code + "\n").encode())
         await writer.drain()
         writer.close()
+        submitted.set_result(None)
 
     def cancel_authentication(self) -> bool:
         """取消当前正在进行的登录认证请求。"""

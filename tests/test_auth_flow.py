@@ -207,7 +207,7 @@ class AuthFlowTests(unittest.IsolatedAsyncioTestCase):
         plugin.context = None
         plugin.runtime = self.manager
 
-        event = types.SimpleNamespace(plain_result=str, is_private_chat=lambda: True)
+        event = types.SimpleNamespace(plain_result=str, is_private_chat=lambda: True, stop_event=Mock())
         results = [r async for r in plugin.agy_login(event, action="--abort")]
         self.assertEqual(len(results), 1)
         self.assertIsNone(self.manager._current_auth_task)
@@ -229,7 +229,7 @@ class AuthFlowTests(unittest.IsolatedAsyncioTestCase):
 
         auth_task = self.manager._current_auth_task
         abort_results = [r async for r in plugin.agy_login(event, action="--abort")]
-        self.assertEqual(len(abort_results), 1)
+        self.assertEqual(abort_results, [])
         self.assertTrue(auth_task.cancelling() or auth_task.cancelled())
 
         await login_gen.__anext__()
@@ -241,7 +241,7 @@ class AuthFlowTests(unittest.IsolatedAsyncioTestCase):
         plugin = AntigravityACPPlugin.__new__(AntigravityACPPlugin)
         plugin.runtime = self.manager
         event = types.SimpleNamespace(
-            plain_result=str, is_private_chat=lambda: True, unified_msg_origin="private:admin"
+            plain_result=str, is_private_chat=lambda: True, unified_msg_origin="private:admin", stop_event=Mock()
         )
         stdout = asyncio.StreamReader()
         stdout.feed_data(b"  https://accounts.google.com/o/oauth2/auth?test\n")
@@ -259,7 +259,7 @@ class AuthFlowTests(unittest.IsolatedAsyncioTestCase):
             await anext(plugin.agy_login(event, "--code", "wrong"))
             stdin.write.assert_not_called()
             event.unified_msg_origin = "private:admin"
-            await anext(plugin.agy_login(event, "--code", "example"))
+            self.assertEqual([r async for r in plugin.agy_login(event, "--code", "example")], [])
             await anext(plugin.agy_login(event, "--code", "duplicate"))
             stdin.write.assert_called_once_with(b"example\n")
             async for _ in login:

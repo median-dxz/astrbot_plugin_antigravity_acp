@@ -92,6 +92,8 @@ AstrBot (外层)                          Antigravity ACP (内层)
 - **无浏览器登录**：管理员私聊发送 `/agy login --no-browser`，在手机或另一台电脑上打开链接完成授权，再回到原私聊发送 `/agy login --code <授权码>`。
 - **取消登录**：发送 `/agy login --abort`。登录请求默认在 5 分钟后超时。
 
+授权码提交进度和取消结果由最初的 `/agy login` 请求统一回复。`--code` 和 `--abort` 操作成功时不再单独回复。
+
 Docker 部署请持久化插件数据目录，确保容器运行用户可读写其中的 `profile`。手动登录时请在同一容器中用相同用户执行 `agy --gemini_dir "<插件数据目录>/profile" login --no-browser`。全局参数使用下划线并放在 `login` 前。插件不会强制切换系统凭据库或文件存储模式。
 
 ## ⚙️ 配置说明
