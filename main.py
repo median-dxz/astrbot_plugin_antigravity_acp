@@ -155,16 +155,13 @@ class AntigravityACPPlugin(Star):
                 f"- ACP 版本: {result.acp_version or '未知'}"
                 f"{compat_line}"
             )
-        elif result.error_code == -32000:
-            display = "- 登录状态: 未登录\n请使用 /agy login 登录，无浏览器时请私聊发送 /agy login --no-browser。"
         else:
-            prefix = f"ACP 错误 [{result.error_code}]: " if result.error_code is not None else ""
             compat_tip = (
                 f"\n- 兼容性状态: {self.runtime.compatibility.message}"
                 if not self.runtime.compatibility.compatible
                 else ""
             )
-            display = f"- 登录状态: 检查失败\n- 错误信息: {prefix}{result.error_message}{compat_tip}"
+            display = f"- 登录状态: {result.error_message}{compat_tip}"
         yield event.plain_result(display)
 
     @filter.permission_type(filter.PermissionType.ADMIN)

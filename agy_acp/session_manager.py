@@ -574,7 +574,7 @@ class AntigravitySessionManager:
         self.model_select_options = []
         result = await self.check_login(require_models=True)
         if not result.authenticated:
-            raise RuntimeError(f"CLI 已完成登录，但 ACP 验证失败：{result.error_message or '未登录'}")
+            raise RuntimeError(f"CLI 已完成登录，但 ACP 验证失败：{result.error_message}")
 
     async def submit_login_code(self, code: str) -> None:
         writer = self._code_input
@@ -598,8 +598,6 @@ class AntigravitySessionManager:
     async def fetch_model_options(self) -> list[dict[str, Any]]:
         result = await self.check_login(require_models=True)
         # AstrBot Dashboard exposes ValueError messages to the administrator.
-        if result.error_code == -32000:
-            raise ValueError("Antigravity 未登录或登录已失效，请管理员发送 /agy login 完成授权。")
         if not result.authenticated:
             raise ValueError(result.error_message)
         return self.model_select_options
@@ -664,8 +662,8 @@ class AntigravitySessionManager:
                     authenticated=False,
                     acp_version=version,
                     auth_url=self.last_auth_url,
-                    error_code=-32000,
-                    error_message=str(exc),
+                    error_code=exc.code,
+                    error_message="Antigravity 未登录或登录已失效，使用 /agy login 完成授权。",
                 )
             return LoginCheckResult(
                 authenticated=False,
