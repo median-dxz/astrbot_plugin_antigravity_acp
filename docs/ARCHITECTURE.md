@@ -24,7 +24,7 @@
 | :--- | :--- | :--- |
 | **L1. 通道接入与会话生命周期** | AstrBot | 由 AstrBot 管道与 `ConversationManager` 管理多平台消息路由、会话 `cid` 生命周期及历史落盘。 |
 | **L2. 人格、记忆与动态上下文** | AstrBot（插件动静分离） | 静态人设（`Persona.prompt`、可选 `<identity_override>`）在 `session/new` 时通过 `_meta.antigravity.systemPrompt.append` 注入（绝不塞入大段历史）；每轮动态增量（当前时间、RAG 检索片段、记忆块等）经 `prompt_builder` 剥离后随当轮 `session/prompt` 传入。 |
-| **L3. 多轮状态与双端压缩协同** | 双端协同 | 正常递增对话复用或通过 `session/resume` 恢复同一 ACP 会话，依托 AGY 原生缓存与 `AutoCompact`；仅当检测到 `/clear`、删消息、分叉或 AstrBot 主动压缩导致失同步时，清理旧会话并通过临时会话压缩 + UTF-8 安全预检重建。 |
+| **L3. 多轮状态与双端压缩协同** | 双端协同 | 正常递增对话复用或通过 `session/resume` 恢复同一 ACP 会话，压缩职责完全交由 AstrBot 与 AGY 原生 `AutoCompact` 各自管理；仅当新建/重建会话或无状态一次性请求需要注入超长历史时，由传输层按 `100 KB` 在同一会话内无损分块静默喂入。 |
 | **L4. 内层推理与多步工具循环** | Antigravity ACP | 单轮 `session/prompt` 内部的 `Model → Tool → Model` 多步规划与调用由 ACP 原生驱动，直到 `stopReason == "end_turn"` 返回最终结果。 |
 | **L5. 通用环境内置工具** | Antigravity ACP | 按配置开放 AGY 原生 Google 联网搜索（`search_web`）以及受工作区限制的文件与终端工具；启用原生搜索时仅按精确工具名去重 AstrBot 重复搜索工具，保留网页正文提取工具（如 `tavily_extract_web_page` 等）。 |
 | **L6. AstrBot `@llm_tool` 生态** | AstrBot 定义与执行（经 MCP 桥接） | 插件在同进程启动仅监听 `127.0.0.1` 的轻量 HTTP MCP 服务（`LocalHttpMcpBridge`），在 `session/new` 与 `session/resume` 时同步最新端口的 `mcpServers`，并按安全/运行时边界过滤计算机工具与 4.30+ 原生子代理工具。 |
@@ -44,7 +44,7 @@ astrbot_plugin_antigravity_acp/
 └── agy_acp/
     ├── installer.py             # agy CLI 定位、独立 profile 参数与子进程环境变量构造
     ├── acp_client.py            # JSON-RPC 2.0 over stdio 客户端、流式通知与 stderr 诊断读取
-    ├── session_manager.py       # 常驻进程、版本兼容校验、session/resume、临时压缩与清理
+    ├── session_manager.py       # 常驻进程、版本兼容校验、session/resume、无损分块喂入与清理
     ├── session_pool.py          # 活跃会话缓存、AstrBot KV 持久化绑定与历史同步校验
     ├── prompt_builder.py        # System Prompt 动静分离、UTF-8 预算预检截断与多模态块构造
     ├── permission_guard.py      # 工具裁剪策略与运行时权限审批守卫
@@ -64,9 +64,9 @@ astrbot_plugin_antigravity_acp/
 - **正常递增对话**：`conversation_id` 一致、`last_history_head_hash` 未变、`len(history) >= last_history_len` 且未发生最新轮回滚时，插件不再硬卡固定轮数踢出，而是持续复用/`resume` 同一 ACP 会话，由 AGY 原生缓存与 `AutoCompact` 自动处理长上下文。
 - **失同步重建**：当 AstrBot 侧发生 `/clear`、删消息、分叉回退或触发 `LLMSummaryCompressor` 压缩导致 `head_hash` 改变或长度变短时，插件先通过 `session/close` + 清理插件独立 `profile` 下的会话文件删除旧对话，随后重建新会话。
 
-### 4.3 临时会话压缩与 UTF-8 字节预算预检
-- 为避免在 `session/new` 的 `systemPrompt.append` 注入超长历史引发上游 429，历史上下文统一放在 `session/prompt` 的用户消息块中注入；同时针对 `agy` 单条用户消息约 ~192 KB 的截断上限，插件将注入总预算收口在 **128 KB UTF-8 bytes**（预留 ~64 KB 安全余量）。
-- 当重建待注入历史超过 **32 KB UTF-8 bytes** 时，插件自动保留最近 4 条原话，对其余更早历史开启一个无工具的临时 ACP 会话（禁用所有工具与 MCP）分块生成摘要，完成后立即 `session/close` 并删盘清理；若临时压缩失败则自动降级为字节预算截断，并始终优先保障本轮用户最新提问与动态系统增量完整送达。
+### 4.3 无损分块喂入与 UTF-8 字节预算守卫
+- 为避免在 `session/new` 的 `systemPrompt.append` 注入超长历史引发上游 429，历史上下文统一放在 `session/prompt` 的用户消息块中注入；同时针对 `agy` 单条用户消息约 ~192 KB 的截断上限，插件将单消息预算收口在 **128 KB UTF-8 bytes**（单块上限 **100 KB**）。
+- 插件不再内置额外的临时会话预压缩逻辑：无论是持久会话重建还是 `is_ephemeral` 单次任务（含 AstrBot `LLMSummaryCompressor` 回调），只要历史超出单消息预算，均由传输层按 `100 KB`（最多保留最近 10 块）在同一 ACP 会话内依次静默喂入前置片段（不向 AstrBot 输出），最后一块连同真实用户提问一起正常流式回复。压缩职责完全归属 AstrBot 与 AGY 原生各自管理，消除双会话二次压缩套娃。
 
 ---
 
@@ -97,14 +97,14 @@ sequenceDiagram
         opt 存在旧会话
             Prov->>ACP: session/close + 清理插件 profile 旧轨迹文件
         end
-        opt 历史 > 32 KB UTF-8
-            Prov->>ACP: 临时无工具 session/new -> 滚动摘要 -> session/close 并删盘
-        end
         Prov->>ACP: session/new (静态 systemPrompt, mcpServers, disabledTools)
         ACP-->>Prov: 返回新 acp_session_id
     end
 
     Prov->>ACP: session/set_config_option (同步 model 与 thinking/thought_level)
+    opt 新会话历史 > 100 KB / 超出单消息预算
+        Prov->>ACP: 同会话静默分块 session/prompt (100 KB/块，内部消费不外泄)
+    end
     Prov->>ACP: session/prompt (128 KB UTF-8 安全预检后的 prompt blocks)
     ACP-->>Prov: session/update (流式 chunk)
     Prov->>KV: 更新并持久化最新历史指纹与绑定记录

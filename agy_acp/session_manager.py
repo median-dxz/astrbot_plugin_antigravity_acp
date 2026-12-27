@@ -21,19 +21,14 @@ from .acp_client import AcpClient, AcpError, AcpProcessExited
 from .mcp_tool_bridge import LocalHttpMcpBridge
 from .permission_guard import ASTRBOT_MCP_SERVER_NAME, PermissionDenial, PermissionGuard
 from .prompt_builder import (
-    HISTORY_COMPRESS_THRESHOLD_BYTES,
-    MAX_USER_MESSAGE_BYTES,
+    build_history_feed_chunks,
     build_prompt_blocks,
     build_session_system_prompt,
-    chunk_history_for_compression,
+    compute_history_budget,
     extract_dynamic_system_diff,
-    format_history_for_user_message,
     history_head_hash,
     history_tail_hash,
-    render_history_entries,
     split_contexts,
-    split_history_for_compression,
-    utf8_len,
 )
 from .session_pool import (
     HISTORY_RESET_REASONS,
@@ -47,14 +42,6 @@ PLUGIN_DATA_DIR_NAME = "astrbot_plugin_antigravity_acp"
 
 MIN_REQUIRED_AGY_VERSION: tuple[int, int, int] = (1, 5, 0)
 MIN_RECOMMENDED_AGY_VERSION: tuple[int, int, int] = (1, 5, 20)
-
-_TEMP_SUMMARIZE_SYSTEM_PROMPT = (
-    "You are an objective conversation history summarizer.\n"
-    "Summarize the provided conversation segment concisely in the user's primary language.\n"
-    "Preserve core topics, user preferences, key facts, conclusions, tool outcomes, and any pending context.\n"
-    "Do not greet, do not invent facts, and do not answer unanswered questions in the history. "
-    "Output ONLY the summary text."
-)
 
 _UNSUPPORTED_ACP_MARKERS = (
     "unknown command",
@@ -1033,171 +1020,88 @@ class AntigravitySessionManager:
                 f"server returned {entry.model}/{entry.thinking_level}"
             )
 
-    async def _compress_history_via_temp_session(
+    async def _feed_history_chunks(
         self,
-        history: list[dict[str, Any]],
+        client: AcpClient,
+        entry: SessionEntry,
+        prefix_chunks: list[str],
         *,
-        model: str,
+        abort_signal: asyncio.Event | None,
         trace_id: str,
-    ) -> str | None:
-        """Summarize oversized history in a temporary no-tool ACP session and delete it right after."""
-        chunks = chunk_history_for_compression(history)
-        if not chunks:
-            return None
-
-        temp_entry: SessionEntry | None = None
-        client = await self.ensure_started()
-        try:
-            temp_entry = await self._create_acp_session(
-                session_key=f"__temp_compress_{trace_id}__",
-                conversation_id=None,
-                system_prompt=_TEMP_SUMMARIZE_SYSTEM_PROMPT,
-                history=[],
-                include_mcp=False,
-                disabled_tools=PermissionGuard.all_disabled_tools(),
-                suppress_coding_persona=False,
-                trace_id=trace_id,
-                purpose_origin="compress",
-            )
-            target_thinking = temp_entry.thinking_level
-            if model and temp_entry.model != model:
-                res_cfg = await client.request(
-                    "session/set_config_option",
-                    {"sessionId": temp_entry.acp_session_id, "configId": "model", "value": model},
+        is_ephemeral: bool,
+    ) -> bool:
+        """Silently feed prefix history chunks into the same ACP session without yielding output."""
+        total = len(prefix_chunks)
+        origin = "ephemeral" if is_ephemeral else "chat"
+        sid = entry.acp_session_id
+        for idx, chunk_text in enumerate(prefix_chunks, start=1):
+            if abort_signal is not None and abort_signal.is_set():
+                return False
+            queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+            self._stream_queues[sid] = queue
+            self._turn_diagnostics[sid] = {
+                "trace": trace_id,
+                "started": time.perf_counter(),
+                "prompt_started": time.perf_counter(),
+                "first_update": None,
+                "first": {},
+                "yield_first": {},
+                "counts": {},
+            }
+            self._turn_denials[sid] = []
+            prompt_task = asyncio.create_task(
+                client.request(
+                    "session/prompt",
+                    {"sessionId": sid, "prompt": [{"type": "text", "text": chunk_text}]},
                     trace_id=trace_id,
-                    purpose="config:compress:model",
+                    purpose=f"feed:{origin}:{idx}/{total}",
                 )
-                temp_entry.update_config(res_cfg["configOptions"])
-                target_thinking = temp_entry.thinking_level
-            if "low" in temp_entry.thinking_options:
-                target_thinking = "low"
-            await self._apply_model_and_thinking(
-                client,
-                temp_entry,
-                model,
-                target_thinking,
-                trace_id=trace_id,
-                purpose="config:compress",
             )
-
-            running_summary = ""
-            for idx, chunk_text in enumerate(chunks, start=1):
-                if running_summary:
-                    prompt_body = (
-                        f"Previous partial summary:\n{running_summary}\n\n"
-                        f"Additional conversation history (part {idx}/{len(chunks)}):\n{chunk_text}\n\n"
-                        "Merge and produce an updated concise summary:"
+            try:
+                while not prompt_task.done():
+                    if abort_signal is not None and abort_signal.is_set():
+                        await client.notify("session/cancel", {"sessionId": sid})
+                        return False
+                    get_task = asyncio.create_task(queue.get())
+                    done, _ = await asyncio.wait(
+                        {prompt_task, get_task},
+                        timeout=0.5,
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
-                else:
-                    prompt_body = (
-                        f"Conversation history (part {idx}/{len(chunks)}):\n{chunk_text}\n\n"
-                        "Produce a concise summary:"
-                    )
-
-                queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-                self._stream_queues[temp_entry.acp_session_id] = queue
-                self._turn_diagnostics[temp_entry.acp_session_id] = {
-                    "trace": trace_id,
-                    "started": time.perf_counter(),
-                    "prompt_started": time.perf_counter(),
-                    "first_update": None,
-                    "first": {},
-                    "yield_first": {},
-                    "counts": {},
-                }
-                parts: list[str] = []
-                try:
-                    result = await asyncio.wait_for(
-                        client.request(
-                            "session/prompt",
-                            {
-                                "sessionId": temp_entry.acp_session_id,
-                                "prompt": [{"type": "text", "text": prompt_body}],
-                            },
-                            trace_id=trace_id,
-                            purpose="prompt:compress",
-                        ),
-                        timeout=120,
-                    )
-                    while not queue.empty():
-                        upd = queue.get_nowait()
-                        translated = self._translate_update(upd)
-                        if translated and translated.get("type") == "message":
-                            parts.append(str(translated.get("text") or ""))
-                    if isinstance(result, dict) and (
-                        result.get("error") or result.get("stopReason") in {"error", "failed"}
-                    ):
-                        raise AcpExecutionError("临时压缩会话返回失败状态。")
-                finally:
-                    self._stream_queues.pop(temp_entry.acp_session_id, None)
-                    self._turn_diagnostics.pop(temp_entry.acp_session_id, None)
-
-                running_summary = "".join(parts).strip()
-                if not running_summary:
-                    return None
-
-            logger.info(
-                "[ACP] Compressed out-of-sync history via temp session: trace=%s chunks=%d summary_bytes=%d",
-                trace_id,
-                len(chunks),
-                utf8_len(running_summary),
-            )
-            return running_summary
-        except (AcpAuthenticationRequiredError, AcpIncompatibleVersionError, asyncio.CancelledError):
-            raise
-        except Exception as exc:
-            logger.warning(
-                "[ACP] Temp session compression failed (trace=%s): %s; falling back to safe truncation.",
-                trace_id,
-                exc,
-            )
-            return None
-        finally:
-            if temp_entry is not None:
-                await self._delete_acp_session(temp_entry.acp_session_id, trace_id=trace_id)
-
-    async def _prepare_history_context(
-        self,
-        history: list[dict[str, Any]],
-        *,
-        sys_diff: str,
-        current_user: dict[str, Any],
-        model: str,
-        trace_id: str,
-    ) -> str:
-        """Build bounded history context, running temp-session compression when exceeding 32 KB."""
-        if not history:
-            return ""
-
-        rendered_bytes = sum(utf8_len(line) + 1 for line in render_history_entries(history))
-        if rendered_bytes == 0:
-            return ""
-
-        user_bytes = 0
-        content = current_user.get("content", "")
-        if isinstance(content, str):
-            user_bytes = utf8_len(content)
-        elif isinstance(content, list):
-            user_bytes = sum(
-                utf8_len(str(item.get("text", "")))
-                for item in content
-                if isinstance(item, dict) and item.get("type") == "text"
-            )
-        diff_bytes = utf8_len(sys_diff) + 64 if sys_diff else 0
-        history_budget = max(4096, MAX_USER_MESSAGE_BYTES - user_bytes - diff_bytes - 256)
-
-        if rendered_bytes > HISTORY_COMPRESS_THRESHOLD_BYTES:
-            old_part, recent_part = split_history_for_compression(history)
-            if old_part:
-                summary = await self._compress_history_via_temp_session(
-                    old_part, model=model, trace_id=trace_id
-                )
-                if summary:
-                    return format_history_for_user_message(
-                        recent_part, summary=summary, max_bytes=history_budget
-                    )
-
-        return format_history_for_user_message(history, max_bytes=history_budget)
+                    if get_task in done:
+                        if str(get_task.result().get("sessionUpdate") or "").lower() in {
+                            "error",
+                            "agent_error",
+                        }:
+                            raise AcpExecutionError("分块喂入历史上下文返回错误通知。")
+                    else:
+                        get_task.cancel()
+                while not queue.empty():
+                    if str(queue.get_nowait().get("sessionUpdate") or "").lower() in {
+                        "error",
+                        "agent_error",
+                    }:
+                        raise AcpExecutionError("分块喂入历史上下文返回错误通知。")
+                result = await prompt_task
+                if (abort_signal is not None and abort_signal.is_set()) or (
+                    isinstance(result, dict) and result.get("stopReason") == "cancelled"
+                ):
+                    return False
+                if isinstance(result, dict) and (
+                    result.get("error") or result.get("stopReason") in {"error", "failed"}
+                ):
+                    raise AcpExecutionError("分块喂入历史上下文失败。")
+            finally:
+                if not prompt_task.done():
+                    prompt_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await prompt_task
+                elif not prompt_task.cancelled():
+                    prompt_task.exception()
+                self._stream_queues.pop(sid, None)
+                self._turn_diagnostics.pop(sid, None)
+                self._turn_denials.pop(sid, None)
+        return True
 
     async def _acquire_persistent_session(
         self,
@@ -1206,10 +1110,8 @@ class AntigravitySessionManager:
         conversation_id: str | None,
         sys_prompt: str,
         history: list[dict[str, Any]],
-        current_user: dict[str, Any],
-        model: str,
         trace_id: str,
-    ) -> tuple[SessionEntry, str, str]:
+    ) -> tuple[SessionEntry, str]:
         """Acquire, resume, or rebuild a persistent chat session (caller holds per-key lock)."""
         await self.pool.ensure_loaded()
         stale_sids: list[str] = []
@@ -1230,7 +1132,7 @@ class AntigravitySessionManager:
         if entry is not None:
             in_sync, reason = check_history_sync(entry, conversation_id, history)
             if in_sync:
-                return entry, "reused", ""
+                return entry, "reused"
             _consider_carry(entry, False, reason)
             logger.info(
                 "[ACP] Rebuilding active session due to history desync: trace=%s key=%s reason=%s",
@@ -1251,7 +1153,7 @@ class AntigravitySessionManager:
                 resumed = await self._resume_acp_session(persisted, trace_id=trace_id)
                 if resumed is not None:
                     self.pool.put(resumed)
-                    return resumed, "resumed", ""
+                    return resumed, "resumed"
                 _consider_carry(persisted, True, "resume_failed")
                 await self.pool.delete_persisted(session_key)
             else:
@@ -1281,13 +1183,6 @@ class AntigravitySessionManager:
         for old_sid in dict.fromkeys(stale_sids):
             await self._delete_acp_session(old_sid, trace_id=trace_id)
 
-        history_context = await self._prepare_history_context(
-            history,
-            sys_diff="",
-            current_user=current_user,
-            model=model,
-            trace_id=trace_id,
-        )
         new_entry = await self._create_acp_session(
             session_key=session_key,
             conversation_id=conversation_id,
@@ -1301,7 +1196,7 @@ class AntigravitySessionManager:
         # Do NOT put new_entry into the active pool until its first turn succeeds,
         # so a failed first turn never leaves an uninitialized session that drops history.
         source = "rebuilt" if stale_sids else "created"
-        return new_entry, source, history_context
+        return new_entry, source
 
     async def stream_turn(
         self,
@@ -1357,15 +1252,7 @@ class AntigravitySessionManager:
                 )
 
             t_acquire = time.perf_counter()
-            history_context = ""
             if is_ephemeral:
-                history_context = await self._prepare_history_context(
-                    history,
-                    sys_diff="",
-                    current_user=current_user,
-                    model=resolved_model,
-                    trace_id=trace_id,
-                )
                 entry = await self._create_acp_session(
                     session_key=session_key,
                     conversation_id=None,
@@ -1377,16 +1264,21 @@ class AntigravitySessionManager:
                 )
                 session_source = "ephemeral"
             else:
-                entry, session_source, history_context = await self._acquire_persistent_session(
+                entry, session_source = await self._acquire_persistent_session(
                     session_key=session_key,
                     conversation_id=conversation_id,
                     sys_prompt=sys_prompt,
                     history=history,
-                    current_user=current_user,
-                    model=resolved_model,
                     trace_id=trace_id,
                 )
                 self.mcp_bridge.bind_acp_session(session_key, entry.acp_session_id)
+
+            prefix_chunks: list[str] = []
+            history_context = ""
+            if session_source in {"created", "rebuilt", "ephemeral"}:
+                prefix_chunks, history_context = build_history_feed_chunks(
+                    history, final_budget=compute_history_budget(current_user)
+                )
 
             t_acquired = time.perf_counter()
             delete_session_on_exit = is_ephemeral or session_source in {"created", "rebuilt"}
@@ -1422,6 +1314,18 @@ class AntigravitySessionManager:
                         entry.thinking_level,
                         self.stream_thoughts,
                     )
+
+                    if prefix_chunks:
+                        fed_ok = await self._feed_history_chunks(
+                            client,
+                            entry,
+                            prefix_chunks,
+                            abort_signal=abort_signal,
+                            trace_id=trace_id,
+                            is_ephemeral=is_ephemeral,
+                        )
+                        if not fed_ok:
+                            return
 
                     if session_source in {"created", "rebuilt", "ephemeral"}:
                         dynamic_diff = ""

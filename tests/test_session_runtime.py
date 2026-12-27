@@ -23,7 +23,6 @@ api = ensure_astrbot_api()
 from agy_acp import prompt_builder
 from agy_acp import session_manager as module
 from agy_acp.acp_client import AcpClient, AcpError, AcpProcessExited
-from agy_acp.permission_guard import PermissionGuard
 from agy_acp.session_manager import (
     AcpAuthenticationRequiredError,
     AcpIncompatibleVersionError,
@@ -88,7 +87,7 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 manager.configure({"model_settings": {"default_thinking_effort": "medium"}})
                 manager.ensure_started = AsyncMock(return_value=object())
                 manager._acquire_persistent_session = AsyncMock(
-                    return_value=(entry(), "created", "")
+                    return_value=(entry(), "created")
                 )
                 manager._apply_model_and_thinking = AsyncMock(side_effect=RuntimeError("captured"))
                 with self.assertRaisesRegex(RuntimeError, "captured"):
@@ -687,99 +686,87 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((conv_dir / "old-sid-1.db").exists())
             self.assertFalse((brain_dir / "old-sid-1").exists())
 
-    async def test_oversized_history_triggers_temp_compression_and_cleans_up(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            manager = AntigravitySessionManager(root)
-            manager.guard.workspace_root = root
-            manager.guard.enable_astrbot_mcp_bridge = False
-            manager.default_thinking_effort = "low"
+    async def test_oversized_history_feeds_chunks_without_temp_compression_or_leaking_acks(
+        self,
+    ) -> None:
+        """Oversized history feeds silent 100 KB chunks in one session for both persistent and ephemeral turns."""
+        huge_history = [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": f"MSG_{i}_" + ("汉" * 1500)}
+            for i in range(50)
+        ]
+        for label, sid_arg, cid_arg in [
+            ("persistent", "chat", "conv"),
+            ("ephemeral", None, None),
+        ]:
+            with self.subTest(mode=label):
+                manager = AntigravitySessionManager(self.data_root)
+                manager.guard.workspace_root = self.data_root
+                manager.guard.enable_astrbot_mcp_bridge = False
+                manager.default_thinking_effort = "low"
+                new_calls = []
+                prompts = []
 
-            conv_dir = manager.app_data_root / "conversations"
-            conv_dir.mkdir(parents=True)
-            new_calls = []
-            closed_sids = []
-            prompts_by_sid: dict[str, list] = {}
-
-            async def req(method, params, **kwargs):
-                if method == "session/new":
-                    sid = f"sid-{len(new_calls) + 1}"
-                    new_calls.append((sid, params))
-                    (conv_dir / f"{sid}.db").write_text("dummy", encoding="utf-8")
-                    return {"sessionId": sid, **config("gemini-3.8-flash", "low")}
-                if method == "session/close":
-                    closed_sids.append(params["sessionId"])
-                    return {}
-                sid = params["sessionId"]
-                prompts_by_sid.setdefault(sid, []).append(params["prompt"])
-                reply = "COMPRESSED_SUMMARY_TEXT" if sid == "sid-1" else "FINAL_ANSWER"
-                manager._on_notification(
-                    "session/update",
-                    {
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": {"type": "text", "text": reply},
+                async def req(method, params, **kwargs):
+                    if method == "session/new":
+                        new_calls.append(params)
+                        return {"sessionId": "sid-chunk", **config("gemini-3.8-flash", "low")}
+                    if method == "session/close":
+                        return {}
+                    prompts.append(json.dumps(params["prompt"], ensure_ascii=False))
+                    reply = "FINAL_ANSWER" if "LATEST_QUESTION" in prompts[-1] else "OK"
+                    manager._on_notification(
+                        "session/update",
+                        {
+                            "sessionId": "sid-chunk",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": reply},
+                            },
                         },
-                    },
-                )
-                return {"usage": {}, "stopReason": "end_turn"}
+                    )
+                    return {"usage": {}, "stopReason": "end_turn"}
 
-            manager._client = _fake_client(running=True, request=req)
-            big_history = [
-                {
-                    "role": "user" if i % 2 == 0 else "assistant",
-                    "content": f"MSG_{i}_" + ("中" * 1500),
-                }
-                for i in range(16)
-            ]
-            contexts = [*big_history, {"role": "user", "content": "LATEST_QUESTION"}]
-
-            out = [
-                c
-                async for c in manager.stream_turn(
-                    prompt="LATEST_QUESTION",
-                    session_id="chat",
-                    conversation_id="conv",
-                    contexts=contexts,
-                    system_prompt="PERSONA",
-                    func_tool=None,
-                    image_urls=None,
-                    audio_urls=None,
-                    model="gemini-3.8-flash",
+                manager._client = _fake_client(running=True, request=req)
+                out = [
+                    c
+                    async for c in manager.stream_turn(
+                        prompt="LATEST_QUESTION",
+                        session_id=sid_arg,
+                        conversation_id=cid_arg,
+                        contexts=[*huge_history, {"role": "user", "content": "LATEST_QUESTION"}],
+                        system_prompt="PERSONA",
+                        func_tool=None,
+                        image_urls=None,
+                        audio_urls=None,
+                        model="gemini-3.8-flash",
+                    )
+                ]
+                self.assertEqual(len(new_calls), 1)
+                self.assertGreaterEqual(len(prompts), 3)
+                self.assertIn("MSG_0_", prompts[0])
+                self.assertIn("LATEST_QUESTION", prompts[-1])
+                self.assertEqual(
+                    [c["text"] for c in out if c.get("type") == "message"],
+                    ["FINAL_ANSWER"],
                 )
-            ]
-            self.assertEqual(out[0]["text"], "FINAL_ANSWER")
-            self.assertEqual(len(new_calls), 2)
-            temp_sid, temp_params = new_calls[0]
-            self.assertEqual(temp_sid, "sid-1")
-            self.assertEqual(temp_params["mcpServers"], [])
-            self.assertEqual(
-                temp_params["_meta"]["antigravity"]["disabledTools"],
-                PermissionGuard.all_disabled_tools(),
-            )
-            self.assertIn("sid-1", closed_sids)
-            self.assertFalse((conv_dir / "sid-1.db").exists())
-            main_prompt_json = json.dumps(prompts_by_sid["sid-2"], ensure_ascii=False)
-            self.assertIn("COMPRESSED_SUMMARY_TEXT", main_prompt_json)
-            self.assertIn("LATEST_QUESTION", main_prompt_json)
-            self.assertIn("MSG_15_", main_prompt_json)
-            self.assertIn("MSG_4_", main_prompt_json)
 
     def test_prompt_blocks_enforce_utf8_byte_budget_and_protect_current_user(self) -> None:
         huge_history = [
             {"role": "user" if i % 2 == 0 else "assistant", "content": f"HIST_{i}_" + ("汉" * 2000)}
             for i in range(60)
         ]
-        hist_text = prompt_builder.format_history_for_user_message(
+        user_msg = {"role": "user", "content": "CRITICAL_USER_QUESTION_VERCEL"}
+        prefix_chunks, final_history = prompt_builder.build_history_feed_chunks(
             huge_history,
-            summary="SUMMARY_KEEP",
-            max_bytes=prompt_builder.MAX_USER_MESSAGE_BYTES - 1024,
+            final_budget=prompt_builder.compute_history_budget(user_msg, "DYNAMIC_MEM"),
         )
+        self.assertGreaterEqual(len(prefix_chunks), 2)
+        for chunk in prefix_chunks:
+            self.assertLessEqual(prompt_builder.utf8_len(chunk), prompt_builder.MAX_USER_MESSAGE_BYTES)
         blocks = prompt_builder.build_prompt_blocks(
-            {"role": "user", "content": "CRITICAL_USER_QUESTION_VERCEL"},
+            user_msg,
             "DYNAMIC_MEM",
-            history_context=hist_text,
+            history_context=final_history,
         )
         total_bytes = sum(
             prompt_builder.utf8_len(b["text"]) for b in blocks if b.get("type") == "text"
@@ -787,7 +774,6 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(total_bytes, prompt_builder.MAX_USER_MESSAGE_BYTES)
         joined = "\n".join(b["text"] for b in blocks if b.get("type") == "text")
         self.assertIn("CRITICAL_USER_QUESTION_VERCEL", joined)
-        self.assertIn("SUMMARY_KEEP", joined)
         self.assertIn("DYNAMIC_MEM", joined)
         self.assertTrue(joined.endswith("CRITICAL_USER_QUESTION_VERCEL"))
 
