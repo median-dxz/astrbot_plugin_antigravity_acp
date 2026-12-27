@@ -1285,6 +1285,109 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 if name.startswith("_acp_usage_test."):
                     del sys.modules[name]
 
+    async def test_tracked_context_tokens_across_compact_rebuild_and_astrbot_reset(self) -> None:
+        """Accumulate positive AGY deltas across compacts/rebuilds; reset only on AstrBot reset."""
+        manager = AntigravitySessionManager(self.data_root)
+        manager.guard.workspace_root = self.data_root
+        manager.guard.enable_astrbot_mcp_bridge = False
+        manager.default_thinking_effort = "low"
+        created = 0
+        next_used = 0
+        deny_next = False
+
+        async def req(method, params, **kwargs):
+            nonlocal created, deny_next
+            if method == "session/new":
+                created += 1
+                return {"sessionId": f"sid-track-{created}", **config("gemini-3.8-flash", "low")}
+            if method == "session/resume":
+                raise AcpError("session/resume", {"code": -32002, "message": "not found"})
+            if method == "session/close":
+                return {}
+            sid = params["sessionId"]
+            if deny_next:
+                deny_next = False
+                manager._turn_denials[sid].append(
+                    module.PermissionDenial(tool="run_command", reason="denied")
+                )
+                return {"usage": {}, "stopReason": "end_turn"}
+            manager._on_notification(
+                "session/update",
+                {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "usage_update", "used": next_used, "size": 1048576},
+                },
+            )
+            manager._on_notification(
+                "session/update",
+                {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "OK"},
+                    },
+                },
+            )
+            return {"usage": {}, "stopReason": "end_turn"}
+
+        manager._client = _fake_client(running=True, request=req)
+
+        async def turn(history: list[dict[str, Any]], prompt: str, used: int) -> int:
+            nonlocal next_used
+            next_used = used
+            chunks = [
+                c
+                async for c in manager.stream_turn(
+                    prompt=prompt,
+                    session_id="chat",
+                    conversation_id="conv",
+                    contexts=[*history, {"role": "user", "content": prompt}],
+                    system_prompt="",
+                    func_tool=None,
+                    image_urls=None,
+                    audio_urls=None,
+                    model="gemini-3.8-flash",
+                )
+            ]
+            return next(c["context_token_usage"] for c in chunks if c.get("type") == "final")
+
+        def append(hist: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
+            return [
+                *hist,
+                {"role": "user", "content": f"u{n}"},
+                {"role": "assistant", "content": f"a{n}"},
+            ]
+
+        h: list[dict[str, Any]] = []
+        # 1. created -> 100k; 2. normal growth (+15k) -> 115k
+        self.assertEqual(await turn(h, "p1", 100_000), 100_000)
+        h = append(h, 1)
+        self.assertEqual(await turn(h, "p2", 115_000), 115_000)
+        # 3. AGY native auto-compact (delta=0) -> 115k; 4. post-compact (+4k) -> 119k
+        h = append(h, 2)
+        self.assertEqual(await turn(h, "p3", 20_000), 115_000)
+        h = append(h, 3)
+        self.assertEqual(await turn(h, "p4", 24_000), 119_000)
+        # 5. resume failure rebuild -> inherits 119k despite used=21k
+        manager.pool.clear()
+        h = append(h, 4)
+        self.assertEqual(await turn(h, "p5", 21_000), 119_000)
+        # 6. permission-denied eviction -> non-reset rebuild inherits 119k; 7. growth (+5k) -> 124k
+        h = append(h, 5)
+        deny_next = True
+        with self.assertRaises(module.AcpPermissionDeniedError):
+            await turn(h, "p6_denied", 0)
+        self.assertEqual(await turn(h, "p6_retry", 18_000), 119_000)
+        h = append(h, 6)
+        self.assertEqual(await turn(h, "p7", 23_000), 124_000)
+        # 8. AstrBot llm_compress head replacement -> resets to 30k; 9. /clear -> resets to 1.5k
+        h_compressed = [
+            {"role": "user", "content": "Our previous history conversation summary: ..."},
+            {"role": "assistant", "content": "Acknowledged."},
+        ]
+        self.assertEqual(await turn(h_compressed, "p8", 30_000), 30_000)
+        self.assertEqual(await turn([], "fresh", 1_500), 1_500)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,7 +35,13 @@ from .prompt_builder import (
     split_history_for_compression,
     utf8_len,
 )
-from .session_pool import SessionEntry, SessionKVStore, SessionPool, check_history_sync
+from .session_pool import (
+    HISTORY_RESET_REASONS,
+    SessionEntry,
+    SessionKVStore,
+    SessionPool,
+    check_history_sync,
+)
 
 PLUGIN_DATA_DIR_NAME = "astrbot_plugin_antigravity_acp"
 
@@ -1207,6 +1213,17 @@ class AntigravitySessionManager:
         """Acquire, resume, or rebuild a persistent chat session (caller holds per-key lock)."""
         await self.pool.ensure_loaded()
         stale_sids: list[str] = []
+        inherited_tracked_tokens = 0
+        saw_history_reset = False
+
+        def _consider_carry(candidate: SessionEntry, in_sync: bool, reason: str) -> None:
+            nonlocal inherited_tracked_tokens, saw_history_reset
+            if not in_sync and reason in HISTORY_RESET_REASONS:
+                saw_history_reset = True
+            else:
+                inherited_tracked_tokens = max(
+                    inherited_tracked_tokens, candidate.tracked_context_tokens
+                )
 
         # 1. Check active in-memory session
         entry = self.pool.get(session_key)
@@ -1214,6 +1231,7 @@ class AntigravitySessionManager:
             in_sync, reason = check_history_sync(entry, conversation_id, history)
             if in_sync:
                 return entry, "reused", ""
+            _consider_carry(entry, False, reason)
             logger.info(
                 "[ACP] Rebuilding active session due to history desync: trace=%s key=%s reason=%s",
                 trace_id,
@@ -1234,8 +1252,10 @@ class AntigravitySessionManager:
                 if resumed is not None:
                     self.pool.put(resumed)
                     return resumed, "resumed", ""
+                _consider_carry(persisted, True, "resume_failed")
                 await self.pool.delete_persisted(session_key)
             else:
+                _consider_carry(persisted, in_sync, reason)
                 if not in_sync:
                     logger.info(
                         "[ACP] Persisted session desynced: trace=%s key=%s reason=%s",
@@ -1250,6 +1270,12 @@ class AntigravitySessionManager:
                     )
                 stale_sids.append(persisted.acp_session_id)
                 await self.pool.delete_persisted(session_key)
+
+        if not saw_history_reset:
+            inherited_tracked_tokens = max(
+                inherited_tracked_tokens,
+                self.pool.peek_carried_tokens(session_key, conversation_id, history),
+            )
 
         # 3. Clean up stale ACP conversations before creating replacement
         for old_sid in dict.fromkeys(stale_sids):
@@ -1271,6 +1297,7 @@ class AntigravitySessionManager:
             trace_id=trace_id,
             purpose_origin="chat",
         )
+        new_entry.tracked_context_tokens = inherited_tracked_tokens
         # Do NOT put new_entry into the active pool until its first turn succeeds,
         # so a failed first turn never leaves an uninitialized session that drops history.
         source = "rebuilt" if stale_sids else "created"
@@ -1530,6 +1557,7 @@ class AntigravitySessionManager:
                         )
                         if not is_cancelled and not has_reply_text and denials:
                             if not is_ephemeral:
+                                self.pool.carry_tracked_tokens(entry)
                                 self.pool.remove(session_key)
                                 await self.pool.delete_persisted(session_key)
                             delete_session_on_exit = True
@@ -1545,11 +1573,34 @@ class AntigravitySessionManager:
                             )
                         t_done = time.perf_counter()
                         entry.turn_count += 1
+                        reported_context_tokens = context_token_usage
                         if not is_ephemeral:
+                            if context_token_usage is not None:
+                                if (
+                                    session_source in {"created", "rebuilt"}
+                                    or entry.tracked_context_tokens <= 0
+                                ):
+                                    tracked = max(
+                                        entry.tracked_context_tokens, context_token_usage
+                                    )
+                                else:
+                                    delta = (
+                                        max(0, context_token_usage - entry.last_agy_used)
+                                        if entry.last_agy_used > 0
+                                        else 0
+                                    )
+                                    tracked = max(
+                                        entry.tracked_context_tokens + delta,
+                                        context_token_usage,
+                                    )
+                                entry.last_agy_used = context_token_usage
+                                entry.tracked_context_tokens = tracked
+                                reported_context_tokens = tracked
                             entry.last_history_len = len(history)
                             if history:
                                 entry.last_history_head_hash = history_head_hash(history)
                                 entry.last_history_tail_hash = history_tail_hash(history)
+                            self.pool.clear_carried_tokens(session_key)
                             self.pool.put(entry)
                             delete_session_on_exit = False
                             await self.pool.save_entry(entry)
@@ -1587,7 +1638,7 @@ class AntigravitySessionManager:
                         yield {
                             "type": "final",
                             "usage": result.get("usage") if isinstance(result, dict) else None,
-                            "context_token_usage": context_token_usage,
+                            "context_token_usage": reported_context_tokens,
                             "stop_reason": result.get("stopReason")
                             if isinstance(result, dict)
                             else None,
