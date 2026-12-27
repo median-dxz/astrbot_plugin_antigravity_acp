@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **修正多步工具调用的上下文水位上报与 Token 统计**：捕获 AGY 1.6.x 推送的 `usage_update.used` 并写入 `LLMResponse.context_token_usage`，避免多步工具调用的累计计费值被 AstrBot 误判为当前上下文大小而提前触发压缩；同时修正 `_build_token_usage()`，不再从非缓存输入 `inputTokens` 中重复扣减 `cachedReadTokens`，也不再将已包含在 `outputTokens` 内的 `thoughtTokens` 重复累加。
+- **防止 AGY 压缩或意外重建清零 AstrBot 压缩水位**：持久化 `last_agy_used` 与 `tracked_context_tokens`，跨 AGY 原生压缩、重启恢复失败与权限拒单重建持续按正增量累积上下文水位；仅在检测到 AstrBot 会话切换、清空、缩短或头部变更时重置。
+
+### 变更
+
+- **移除插件内置临时会话预压缩，统一改为 100 KB 同会话无损分块静默喂入**：彻底移除 `_compress_history_via_temp_session` 等插件侧预压缩逻辑；所有新建/重建及无状态一次性请求（含 AstrBot `LLMSummaryCompressor` 回调）超出单消息预算时统一在同一 ACP 会话内按 `100 KB` 无损分块静默喂入，消除双会话二次压缩套娃，压缩职责完全交还 AstrBot 与 AGY 原生各自管理。
+
 ## [0.2.3] - 2026-12-25
 
 ### 新增
@@ -15,7 +24,7 @@
 - 修复未登录时拉取模型列表缺少错误原因的问题。管理面板和 `/agy models` 现在会提示管理员使用 `/agy login` 授权。
 - `/agy login` 改用官方 CLI 打开 Google 登录页，绕开 ACP 本地登录页的 WebSocket 黑屏问题。两种登录方式均沿用插件的 profile 和代理设置。
 - 登录成功后保留已有 ACP 会话及其持久化映射。重启后若某个会话恢复失败，仅重建该会话。
-- 授权码提交和取消登录的结果通过原始登录请求反馈。
+- 授权码提交和取消登录的结果通过原始登录对话反馈。
 
 ## [0.2.2] - 2026-12-20
 

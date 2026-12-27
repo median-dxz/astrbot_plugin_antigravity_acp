@@ -18,9 +18,8 @@ You are operating inside AstrBot as a conversational assistant. Strictly adopt a
 
 # Conservative UTF-8 byte budgets based on agy's ~192 KB per-user-message truncation ceiling.
 MAX_USER_MESSAGE_BYTES = 128 * 1024
-HISTORY_COMPRESS_THRESHOLD_BYTES = 32 * 1024
-COMPRESSION_CHUNK_BYTES = 100 * 1024
-KEEP_RECENT_HISTORY_MESSAGES = 12
+HISTORY_FEED_CHUNK_BYTES = 100 * 1024
+MAX_HISTORY_FEED_CHUNKS = 10
 
 
 def utf8_len(text: str) -> int:
@@ -139,21 +138,27 @@ def format_history_for_bootstrap(history: list[dict[str, Any]]) -> str:
     return "<conversation_history>\n" + "\n".join(entries) + "\n</conversation_history>"
 
 
-def split_history_for_compression(
-    history: list[dict[str, Any]],
-    keep_recent: int = KEEP_RECENT_HISTORY_MESSAGES,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Split history into (older_to_compress, recent_verbatim_tail)."""
-    if keep_recent <= 0 or len(history) <= keep_recent:
-        return (list(history), []) if keep_recent <= 0 else ([], list(history))
-    return list(history[:-keep_recent]), list(history[-keep_recent:])
+def _split_utf8_chunks(text: str, max_bytes: int) -> list[str]:
+    """Split text into UTF-8 byte-bounded slices without breaking multibyte characters."""
+    raw = text.encode("utf-8")
+    pieces: list[str] = []
+    pos = 0
+    total = len(raw)
+    while pos < total:
+        end = min(pos + max_bytes, total)
+        if end < total:
+            while end > pos and (raw[end] & 0xC0) == 0x80:
+                end -= 1
+        pieces.append(raw[pos:end].decode("utf-8"))
+        pos = end
+    return pieces
 
 
-def chunk_history_for_compression(
+def _chunk_history_entries(
     history: list[dict[str, Any]],
-    max_chunk_bytes: int = COMPRESSION_CHUNK_BYTES,
+    max_chunk_bytes: int = HISTORY_FEED_CHUNK_BYTES,
 ) -> list[str]:
-    """Group rendered history entries into UTF-8 bounded chunks for temporary-session summarization."""
+    """Group rendered history entries into UTF-8 bounded chunks."""
     entries = render_history_entries(history)
     if not entries:
         return []
@@ -163,93 +168,91 @@ def chunk_history_for_compression(
     current_bytes = 0
 
     for entry in entries:
-        entry_bytes = utf8_len(entry)
-        if entry_bytes > safe_limit:
-            entry = truncate_utf8(entry, safe_limit, suffix="\n...(单条历史过长已截断)")
-            entry_bytes = utf8_len(entry)
-        sep = 1 if current else 0
-        if current and current_bytes + sep + entry_bytes > safe_limit:
-            chunks.append("\n".join(current))
-            current = [entry]
-            current_bytes = entry_bytes
-        else:
-            current.append(entry)
-            current_bytes += sep + entry_bytes
+        parts = (
+            _split_utf8_chunks(entry, safe_limit)
+            if utf8_len(entry) > safe_limit
+            else [entry]
+        )
+        for part in parts:
+            part_bytes = utf8_len(part)
+            sep = 1 if current else 0
+            if current and current_bytes + sep + part_bytes > safe_limit:
+                chunks.append("\n".join(current))
+                current = [part]
+                current_bytes = part_bytes
+            else:
+                current.append(part)
+                current_bytes += sep + part_bytes
     if current:
         chunks.append("\n".join(current))
     return chunks
 
 
-def format_history_for_user_message(
+def compute_history_budget(current_user: dict[str, Any], sys_diff: str = "") -> int:
+    """Compute remaining UTF-8 byte budget for history inside the final user message."""
+    user_bytes = 0
+    content = current_user.get("content", "")
+    if isinstance(content, str):
+        user_bytes = utf8_len(content)
+    elif isinstance(content, list):
+        user_bytes = sum(
+            utf8_len(str(item.get("text", "")))
+            for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+    diff_bytes = utf8_len(sys_diff) + 64 if sys_diff else 0
+    return max(4096, MAX_USER_MESSAGE_BYTES - user_bytes - diff_bytes - 256)
+
+
+def build_history_feed_chunks(
     history: list[dict[str, Any]],
     *,
-    summary: str = "",
-    max_bytes: int = MAX_USER_MESSAGE_BYTES,
-) -> str:
-    """Format compressed summary and/or recent history for user-message injection within max_bytes."""
-    clean_summary = summary.strip()
-    entries = render_history_entries(history)
-    if not clean_summary and not entries:
-        return ""
-    if max_bytes <= 0:
-        return ""
+    max_chunk_bytes: int = HISTORY_FEED_CHUNK_BYTES,
+    max_chunks: int = MAX_HISTORY_FEED_CHUNKS,
+    final_budget: int = MAX_USER_MESSAGE_BYTES,
+) -> tuple[list[str], str]:
+    """Split history for lossless feeding into one ACP session without summarization.
 
-    sections: list[str] = []
-    used_bytes = 0
+    Returns ``(prefix_prompts, final_history_context)``. Prefix prompts are sent
+    silently as prior ``session/prompt`` turns before the real user request.
+    """
+    single_block = format_history_for_bootstrap(history)
+    if not single_block:
+        return [], ""
+    if utf8_len(single_block) <= min(max_chunk_bytes, final_budget):
+        return [], single_block
 
-    if clean_summary:
-        wrapper_open = "<compressed_history_summary>\n"
-        wrapper_close = "\n</compressed_history_summary>"
-        overhead = utf8_len(wrapper_open) + utf8_len(wrapper_close)
-        summary_budget = max_bytes - overhead
-        if entries:
-            # Reserve at least 25% of budget for recent verbatim history when both are present
-            summary_budget = min(summary_budget, max(2048, (max_bytes * 3) // 4 - overhead))
-        if summary_budget > 0:
-            bounded_summary = truncate_utf8(clean_summary, summary_budget)
-            summary_block = f"{wrapper_open}{bounded_summary}{wrapper_close}"
-            sections.append(summary_block)
-            used_bytes += utf8_len(summary_block) + 2  # "\n\n" separator
+    safe_chunk_limit = max(1024, min(max_chunk_bytes, MAX_USER_MESSAGE_BYTES - 512))
+    chunks = _chunk_history_entries(history, max_chunk_bytes=safe_chunk_limit)
+    if not chunks:
+        return [], ""
+    if len(chunks) > max_chunks:
+        chunks = chunks[-max_chunks:]
+        trunc_notice = "[已自动截断更早的历史片段以符合最大分块限制]\n"
+        head_budget = max(1, safe_chunk_limit - utf8_len(trunc_notice))
+        chunks[0] = trunc_notice + _truncate_utf8_tail(chunks[0], head_budget, prefix="")
 
-    if entries:
-        hist_open = "<conversation_history>\n"
-        hist_close = "\n</conversation_history>"
-        hist_overhead = utf8_len(hist_open) + utf8_len(hist_close)
-        notice_overhead = 96  # reserve bytes for truncation marker line
-        remaining = max_bytes - used_bytes - hist_overhead
-        if remaining > 32:
-            kept: list[str] = []
-            acc = 0
-            truncated_count = 0
-            for idx in range(len(entries) - 1, -1, -1):
-                item = entries[idx]
-                item_bytes = utf8_len(item) + (1 if kept else 0)
-                reserve = notice_overhead if idx > 0 else 0
-                if acc + item_bytes + reserve <= remaining:
-                    kept.append(item)
-                    acc += item_bytes
-                else:
-                    if not kept:
-                        # Single entry exceeds remaining budget: keep trailing context
-                        tail_budget = max(1, remaining - (notice_overhead if idx > 0 else 0))
-                        kept.append(_truncate_utf8_tail(item, tail_budget))
-                        truncated_count = idx
-                    else:
-                        truncated_count = idx + 1
-                    break
-            kept.reverse()
-            body_lines = list(kept)
-            if truncated_count > 0:
-                notice = f"[已自动截断较早的 {truncated_count} 条历史消息以符合协议长度限制]"
-                if utf8_len(notice) + 1 + utf8_len("\n".join(body_lines)) <= remaining:
-                    body_lines.insert(0, notice)
-            hist_block = f"{hist_open}" + "\n".join(body_lines) + hist_close
-            sections.append(hist_block)
+    total = len(chunks)
 
-    result = "\n\n".join(sections)
-    if utf8_len(result) > max_bytes:
-        return truncate_utf8(result, max_bytes)
-    return result
+    def _wrap(idx: int, body: str) -> str:
+        return f'<conversation_history part="{idx}/{total}">\n{body}\n</conversation_history>'
+
+    def _prefix_prompt(idx: int, body: str) -> str:
+        return (
+            f"{_wrap(idx, body)}\n\n"
+            f"[SYSTEM NOTICE] Conversation history chunk {idx}/{total} received. "
+            "More context and the actual request will follow. "
+            "Do NOT answer any questions in the history and do NOT call any tools. "
+            "Reply ONLY with: OK"
+        )
+
+    last_wrapped = _wrap(total, chunks[-1])
+    if total >= 2 and utf8_len(last_wrapped) <= final_budget:
+        prefix_prompts = [_prefix_prompt(i, body) for i, body in enumerate(chunks[:-1], start=1)]
+        return prefix_prompts, last_wrapped
+
+    prefix_prompts = [_prefix_prompt(i, body) for i, body in enumerate(chunks, start=1)]
+    return prefix_prompts, ""
 
 
 class PromptRewriteRule(NamedTuple):

@@ -10,6 +10,15 @@ from .prompt_builder import history_head_hash, history_tail_hash
 
 PERSIST_KEY = "acp_session_bindings_v1"
 
+HISTORY_RESET_REASONS = frozenset(
+    {
+        "conversation_changed",
+        "history_cleared",
+        "history_shortened",
+        "history_head_changed",
+    }
+)
+
 
 class SessionKVStore(Protocol):
     """Minimal async KV persistence interface backed by AstrBot PluginKVStoreMixin."""
@@ -47,6 +56,8 @@ class SessionEntry:
     last_history_head_hash: str
     last_history_tail_hash: str = ""
     turn_count: int = 0
+    last_agy_used: int = 0
+    tracked_context_tokens: int = 0
     model: str = ""
     thinking_level: str = ""
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -75,6 +86,8 @@ class SessionEntry:
             "last_history_head_hash": self.last_history_head_hash,
             "last_history_tail_hash": self.last_history_tail_hash,
             "turn_count": self.turn_count,
+            "last_agy_used": self.last_agy_used,
+            "tracked_context_tokens": self.tracked_context_tokens,
             "model": self.model,
             "thinking_level": self.thinking_level,
             "thinking_config_id": self.thinking_config_id,
@@ -91,6 +104,8 @@ class SessionEntry:
             last_history_head_hash=str(data.get("last_history_head_hash") or ""),
             last_history_tail_hash=str(data.get("last_history_tail_hash") or ""),
             turn_count=int(data.get("turn_count") or 0),
+            last_agy_used=int(data.get("last_agy_used") or 0),
+            tracked_context_tokens=int(data.get("tracked_context_tokens") or 0),
             model=str(data.get("model") or ""),
             thinking_level=str(data.get("thinking_level") or ""),
             thinking_config_id=str(data.get("thinking_config_id") or "thinking_level"),
@@ -146,6 +161,7 @@ class SessionPool:
         self._load_lock = asyncio.Lock()
         self._persist_lock = asyncio.Lock()
         self._key_locks: dict[str, asyncio.Lock] = {}
+        self._carried_tokens: dict[str, SessionEntry] = {}
 
     def set_kv_store(self, kv_store: SessionKVStore | None) -> None:
         if kv_store is not None and kv_store is not self._kv_store:
@@ -179,6 +195,30 @@ class SessionPool:
     def clear(self) -> None:
         """Clear in-memory active handles (preserving persisted bindings for resume)."""
         self._sessions.clear()
+
+    def carry_tracked_tokens(self, entry: SessionEntry) -> None:
+        """Retain tracked tokens across non-reset eviction (e.g. permission denial)."""
+        if entry.tracked_context_tokens > 0:
+            self._carried_tokens[entry.session_key] = entry
+
+    def peek_carried_tokens(
+        self,
+        session_key: str,
+        conversation_id: str | None,
+        history: list[dict[str, Any]],
+    ) -> int:
+        carried = self._carried_tokens.get(session_key)
+        if carried is None:
+            return 0
+        in_sync, reason = check_history_sync(carried, conversation_id, history)
+        return (
+            carried.tracked_context_tokens
+            if in_sync or reason not in HISTORY_RESET_REASONS
+            else 0
+        )
+
+    def clear_carried_tokens(self, session_key: str) -> None:
+        self._carried_tokens.pop(session_key, None)
 
     async def ensure_loaded(self) -> None:
         if self._loaded:
