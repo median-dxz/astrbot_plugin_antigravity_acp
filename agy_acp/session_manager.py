@@ -1427,9 +1427,15 @@ class AntigravitySessionManager:
                     self._turn_denials[entry.acp_session_id] = denials
                     pending_message = ""
                     has_reply_text = False
+                    context_token_usage: int | None = None
 
                     def translate_with_timing(update: dict[str, Any]) -> dict[str, Any] | None:
-                        nonlocal pending_message, has_reply_text
+                        nonlocal pending_message, has_reply_text, context_token_usage
+                        if update.get("sessionUpdate") == "usage_update":
+                            used = update.get("used")
+                            if isinstance(used, int) and not isinstance(used, bool) and used > 0:
+                                context_token_usage = used
+                            return None
                         chunk = self._translate_update(update)
                         if chunk is not None and chunk["type"] == "message":
                             candidate = pending_message + chunk["text"]
@@ -1581,6 +1587,7 @@ class AntigravitySessionManager:
                         yield {
                             "type": "final",
                             "usage": result.get("usage") if isinstance(result, dict) else None,
+                            "context_token_usage": context_token_usage,
                             "stop_reason": result.get("stopReason")
                             if isinstance(result, dict)
                             else None,

@@ -1183,6 +1183,108 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("system_reminder", raw_text)
             self.assertNotIn("用户提问", raw_text)
 
+    async def test_usage_update_extracts_last_positive_context_token_usage(self) -> None:
+        """Track the last positive usage_update.used value and ignore missing/zero resets."""
+        raw_usage = {"inputTokens": 100}
+        for used_values, expected in [([], None), ([0], None), ([0, 12461, 12958], 12958)]:
+            with self.subTest(used_values=used_values):
+                manager = AntigravitySessionManager(self.data_root)
+                manager.guard.workspace_root = self.data_root
+                manager.default_thinking_effort = "low"
+
+                async def request(method, params, _values=used_values, **kwargs):
+                    if method == "session/new":
+                        return {"sessionId": "sid-usage", **config()}
+                    for used in _values:
+                        manager._on_notification(
+                            "session/update",
+                            {
+                                "sessionId": "sid-usage",
+                                "update": {
+                                    "sessionUpdate": "usage_update",
+                                    "used": used,
+                                    "size": 1048576,
+                                },
+                            },
+                        )
+                    manager._on_notification(
+                        "session/update",
+                        {
+                            "sessionId": "sid-usage",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": "DONE"},
+                            },
+                        },
+                    )
+                    return {"usage": raw_usage, "stopReason": "end_turn"}
+
+                manager._client = _fake_client(running=True, request=request)
+                chunks = [
+                    chunk
+                    async for chunk in manager.stream_turn(
+                        prompt="hi",
+                        session_id="chat",
+                        conversation_id="conv",
+                        contexts=[],
+                        system_prompt="",
+                        func_tool=None,
+                        image_urls=None,
+                        audio_urls=None,
+                        model="gemini-3.8-flash",
+                    )
+                ]
+                final = next(c for c in chunks if c.get("type") == "final")
+                self.assertEqual(final["context_token_usage"], expected)
+                self.assertEqual(final["usage"], raw_usage)
+
+    async def test_provider_maps_token_usage_and_assigns_context_token_usage(self) -> None:
+        """Verify provider fixes input_other/output arithmetic and assigns context_token_usage."""
+        stubs = build_provider_stubs(api.logger)
+        package = types.ModuleType("_acp_usage_test")
+        package.__path__ = [str(Path(__file__).resolve().parents[1])]
+        with patch.dict(sys.modules, stubs | {package.__name__: package}):
+            prov_mod = importlib.import_module("_acp_usage_test.provider")
+            runtime = prov_mod.get_runtime_manager()
+            provider = prov_mod.AntigravityACPProvider(
+                {"type": prov_mod.PROVIDER_TYPE_NAME, "model": "gemini-4-neon"}, {}
+            )
+            raw_usage = {
+                "inputTokens": 19173,
+                "outputTokens": 603,
+                "cachedReadTokens": 31152,
+                "cachedWriteTokens": 0,
+                "thoughtTokens": 312,
+                "totalTokens": 50928,
+            }
+
+            async def fake_stream(**kwargs):
+                yield {"type": "message", "text": "OK"}
+                yield {
+                    "type": "final",
+                    "usage": raw_usage,
+                    "context_token_usage": 12958,
+                    "stop_reason": "end_turn",
+                }
+
+            with patch.object(runtime, "stream_turn", side_effect=fake_stream):
+                final_resp = [r async for r in provider.text_chat_stream(prompt="test")][-1]
+            self.assertFalse(final_resp.is_chunk)
+            self.assertEqual(final_resp.context_token_usage, 12958)
+            assert final_resp.usage is not None
+            self.assertEqual(
+                (
+                    final_resp.usage.input_other,
+                    final_resp.usage.input_cached,
+                    final_resp.usage.output,
+                    final_resp.usage.total,
+                ),
+                (19173, 31152, 603, 50928),
+            )
+            for name in list(sys.modules):
+                if name.startswith("_acp_usage_test."):
+                    del sys.modules[name]
+
 
 if __name__ == "__main__":
     unittest.main()

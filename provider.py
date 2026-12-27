@@ -102,14 +102,13 @@ class AntigravityACPProvider(Provider):
     def _build_token_usage(raw_usage: dict[str, Any] | None) -> TokenUsage | None:
         if not isinstance(raw_usage, dict):
             return None
-        input_total = int(raw_usage.get("inputTokens") or 0)
+        input_other = int(raw_usage.get("inputTokens") or 0)
         cached_read = int(raw_usage.get("cachedReadTokens") or 0)
         output_tokens = int(raw_usage.get("outputTokens") or 0)
-        thought_tokens = int(raw_usage.get("thoughtTokens") or 0)
         return TokenUsage(
-            input_other=max(0, input_total - cached_read),
-            input_cached=cached_read,
-            output=output_tokens + thought_tokens,
+            input_other=max(0, input_other),
+            input_cached=max(0, cached_read),
+            output=max(0, output_tokens),
         )
 
     async def text_chat_stream(
@@ -160,6 +159,7 @@ class AntigravityACPProvider(Provider):
         full_text_parts: list[str] = []
         full_thought_parts: list[str] = []
         final_usage: TokenUsage | None = None
+        final_context_token_usage: int | None = None
 
         try:
             async for chunk in runtime_manager.stream_turn(
@@ -210,6 +210,9 @@ class AntigravityACPProvider(Provider):
                         )
                 elif ctype == "final":
                     final_usage = self._build_token_usage(chunk.get("usage"))
+                    raw_ctx = chunk.get("context_token_usage")
+                    if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0:
+                        final_context_token_usage = raw_ctx
         except Exception as exc:
             exc_name = type(exc).__name__
             if exc_name == "AcpPermissionDeniedError":
@@ -258,13 +261,16 @@ class AntigravityACPProvider(Provider):
             len(final_text),
             len(final_thought or ""),
         )
-        yield LLMResponse(
+        final_resp = LLMResponse(
             role="assistant",
             completion_text=final_text,
             reasoning_content=final_thought,
             is_chunk=False,
             usage=final_usage,
         )
+        if final_context_token_usage is not None:
+            final_resp.context_token_usage = final_context_token_usage
+        yield final_resp
 
     async def text_chat(
         self,

@@ -71,4 +71,49 @@
 
 ---
 
+## 3. `usage_update` 与 `session/prompt` Token 统计语义
+
+- **验证版本**：`agy` 1.6.4
+- **验证方式**：真实 `agy acp` 多步 MCP 工具调用回合（2 次串行工具调用、4 步内部 `PLANNER_RESPONSE`）与纯对话单步回合，并与对应会话的 `transcript.jsonl` 逐步交叉核对。
+- **关联代码**：`agy_acp/session_manager.py`、`provider.py`
+
+### 实际观测
+
+1. **`session/update` 推送 `sessionUpdate: "usage_update"`**：
+   - 建会初始先发送复位通知：`{"sessionUpdate": "usage_update", "used": 0, "size": 1048576}`。
+   - 每步内部 LLM 调用结束后推送最新上下文占用，`used` 与 `transcript.jsonl` 中该步的 `input_tokens + cache_read_tokens + output_tokens` 完全一致：
+     - Turn 1（4 步）：`used` 依次为 `12461 -> 12697 -> 12812 -> 12958`；其中最后一步 `step_index: 8` 为 `2174 + 10679 + 105 = 12958`。
+     - Turn 2（1 步）：`used` 为 `13063`，对应 `2238 + 10804 + 21 = 13063`。
+
+2. **`session/prompt` 返回的 `usage`（及 `_meta.antigravity.turnUsage`）是整轮累计值，且满足 `totalTokens == inputTokens + cachedReadTokens + outputTokens`**：
+   - Turn 1：
+
+     ```json
+     {
+       "inputTokens": 19173,
+       "outputTokens": 603,
+       "cachedReadTokens": 31152,
+       "cachedWriteTokens": 0,
+       "thoughtTokens": 312,
+       "totalTokens": 50928
+     }
+     ```
+
+     其中 `19173 + 31152 + 603 = 50928`（`inputTokens` 已经是非缓存输入 `input_other`，`outputTokens` 已经包含 `thoughtTokens`）。
+   - Turn 2：`2238 + 10804 + 21 = 13063`（`thoughtTokens: 19` 已包含在 `outputTokens: 21` 内）。
+
+### 当前实现策略
+
+- 在 `session_manager.py` 单轮循环中捕获 `usage_update`，仅记录最后一个 `used > 0` 的整型值（排除 `bool` 与初始 `used: 0` 复位通知），通过 `"final"` dict 的 `context_token_usage` 字段传给 Provider。
+- 在 `provider.py` 中：
+  - 构造最终 `LLMResponse` 后通过属性赋值 `final_resp.context_token_usage = final_context_token_usage`（因 AstrBot `LLMResponse.__init__` 未声明该参数，不能作为构造参数传入）。
+  - 修正 `_build_token_usage()` 映射为 `input_other = inputTokens`、`input_cached = cachedReadTokens`、`output = outputTokens`，不再重复扣减 `cachedReadTokens` 或重复累加 `thoughtTokens`。
+
+### 尚未证实的边界
+
+- 所有实测样本中 `cachedWriteTokens` 均为 `0`，当前未将其推测性计入 `input_other` 或 `input_cached`。
+- 若较旧版本 `agy` 不发送 `usage_update`，`context_token_usage` 保持 `None`，回退至 AstrBot 默认行为。
+
+---
+
 其他通用架构与异常行为说明（如 `session/resume` 重同步、`-32000` / `-32002`、日志脱敏规范）见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [OBSERVABILITY.md](OBSERVABILITY.md)。

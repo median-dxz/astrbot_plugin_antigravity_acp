@@ -47,8 +47,26 @@ def build_provider_stubs(logger_obj: Any) -> dict[str, types.ModuleType]:
         def _ensure_message_to_dicts(self, contexts: Any) -> list:
             return contexts or []
 
+    class TokenUsageStub:
+        def __init__(
+            self, input_other: int = 0, input_cached: int = 0, output: int = 0
+        ) -> None:
+            self.input_other = input_other
+            self.input_cached = input_cached
+            self.output = output
+
+        @property
+        def input(self) -> int:
+            return self.input_other + self.input_cached
+
+        @property
+        def total(self) -> int:
+            return self.input_other + self.input_cached + self.output
+
     class Response(types.SimpleNamespace):
         def __init__(self, **kwargs: Any) -> None:
+            if "context_token_usage" in kwargs:
+                raise TypeError("LLMResponse.__init__ does not accept context_token_usage")
             super().__init__(
                 **(
                     {
@@ -56,6 +74,7 @@ def build_provider_stubs(logger_obj: Any) -> dict[str, types.ModuleType]:
                         "completion_text": "",
                         "reasoning_content": None,
                         "usage": None,
+                        "context_token_usage": None,
                     }
                     | kwargs
                 )
@@ -75,7 +94,7 @@ def build_provider_stubs(logger_obj: Any) -> dict[str, types.ModuleType]:
         "astrbot.core.platform.astr_message_event": {
             "current_message_event": types.SimpleNamespace(get=lambda: None)
         },
-        "astrbot.core.provider.entities": {"TokenUsage": object, "ToolCallsResult": object},
+        "astrbot.core.provider.entities": {"TokenUsage": TokenUsageStub, "ToolCallsResult": object},
         "astrbot.core.provider.register": {
             "provider_cls_map": {},
             "provider_registry": [],
