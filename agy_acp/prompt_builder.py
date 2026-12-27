@@ -138,6 +138,22 @@ def format_history_for_bootstrap(history: list[dict[str, Any]]) -> str:
     return "<conversation_history>\n" + "\n".join(entries) + "\n</conversation_history>"
 
 
+def _split_utf8_chunks(text: str, max_bytes: int) -> list[str]:
+    """Split text into UTF-8 byte-bounded slices without breaking multibyte characters."""
+    raw = text.encode("utf-8")
+    pieces: list[str] = []
+    pos = 0
+    total = len(raw)
+    while pos < total:
+        end = min(pos + max_bytes, total)
+        if end < total:
+            while end > pos and (raw[end] & 0xC0) == 0x80:
+                end -= 1
+        pieces.append(raw[pos:end].decode("utf-8"))
+        pos = end
+    return pieces
+
+
 def _chunk_history_entries(
     history: list[dict[str, Any]],
     max_chunk_bytes: int = HISTORY_FEED_CHUNK_BYTES,
@@ -152,18 +168,21 @@ def _chunk_history_entries(
     current_bytes = 0
 
     for entry in entries:
-        entry_bytes = utf8_len(entry)
-        if entry_bytes > safe_limit:
-            entry = truncate_utf8(entry, safe_limit, suffix="\n...(单条历史过长已截断)")
-            entry_bytes = utf8_len(entry)
-        sep = 1 if current else 0
-        if current and current_bytes + sep + entry_bytes > safe_limit:
-            chunks.append("\n".join(current))
-            current = [entry]
-            current_bytes = entry_bytes
-        else:
-            current.append(entry)
-            current_bytes += sep + entry_bytes
+        parts = (
+            _split_utf8_chunks(entry, safe_limit)
+            if utf8_len(entry) > safe_limit
+            else [entry]
+        )
+        for part in parts:
+            part_bytes = utf8_len(part)
+            sep = 1 if current else 0
+            if current and current_bytes + sep + part_bytes > safe_limit:
+                chunks.append("\n".join(current))
+                current = [part]
+                current_bytes = part_bytes
+            else:
+                current.append(part)
+                current_bytes += sep + part_bytes
     if current:
         chunks.append("\n".join(current))
     return chunks

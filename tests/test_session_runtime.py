@@ -777,6 +777,19 @@ class SessionRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("DYNAMIC_MEM", joined)
         self.assertTrue(joined.endswith("CRITICAL_USER_QUESTION_VERCEL"))
 
+    def test_oversized_single_history_entry_splits_without_truncating_tail(self) -> None:
+        """A single >100 KB multibyte history entry splits across chunks without dropping its tail."""
+        long_text = ("中文🔥" * 16_000) + "TRAILING_FACT_9911"
+        prefix_chunks, final_history = prompt_builder.build_history_feed_chunks(
+            [{"role": "assistant", "content": long_text}],
+            final_budget=prompt_builder.compute_history_budget({"role": "user", "content": "q"}),
+        )
+        self.assertGreaterEqual(len(prefix_chunks), 1)
+        for chunk in prefix_chunks:
+            self.assertLessEqual(prompt_builder.utf8_len(chunk), prompt_builder.MAX_USER_MESSAGE_BYTES)
+        self.assertIn("TRAILING_FACT_9911", final_history)
+        self.assertNotIn("已截断", "\n".join([*prefix_chunks, final_history]))
+
     async def test_ephemeral_turns_are_isolated_and_cleaned_up(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             manager = AntigravitySessionManager(Path(directory))
